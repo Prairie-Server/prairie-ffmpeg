@@ -1,5 +1,5 @@
 /*
- * Silo event-driven libass dirty-rect GPU subtitle burn-in Metal shaders for
+ * Prairie event-driven libass dirty-rect GPU subtitle burn-in Metal shaders for
  * VideoToolbox NV12 / P010 IOSurface frames.
  *
  * Uses 16x16 tile-binned dirty-rect compositing:
@@ -18,7 +18,7 @@
 
 using namespace metal;
 
-struct SiloSubRect {
+struct PrairieSubRect {
     uint  dst_x;
     uint  dst_y;
     uint  w;
@@ -31,14 +31,14 @@ struct SiloSubRect {
     uint  _pad;
 };
 
-struct SiloSubTile {
+struct PrairieSubTile {
     ushort tx;
     ushort ty;
     uint   list_offset;
     uint   list_count;
 };
 
-struct SiloSubParams {
+struct PrairieSubParams {
     uint frame_w;
     uint frame_h;
     uint num_tiles;
@@ -46,7 +46,7 @@ struct SiloSubParams {
 };
 
 static inline float sample_rect_alpha(device const uchar *alpha_buf,
-                                      SiloSubRect r,
+                                      PrairieSubRect r,
                                       uint px, uint py)
 {
     if (px < r.dst_x || py < r.dst_y)
@@ -63,20 +63,20 @@ static inline float sample_rect_alpha(device const uchar *alpha_buf,
  * Requires MTLReadWriteTextureTier2 (supported on all Apple Silicon GPUs).
  * Grid: threadgroups = (num_tiles, 1, 1), threadsPerThreadgroup = (8, 8, 1).
  */
-kernel void silo_sub_blend_tiles_rw(texture2d<half, access::read_write> tex_y  [[texture(0)]],
+kernel void prairie_sub_blend_tiles_rw(texture2d<half, access::read_write> tex_y  [[texture(0)]],
                                     texture2d<half, access::read_write> tex_uv [[texture(1)]],
-                                    device const SiloSubRect *rects            [[buffer(0)]],
+                                    device const PrairieSubRect *rects            [[buffer(0)]],
                                     device const uchar *alpha_buf              [[buffer(1)]],
-                                    device const SiloSubTile *tiles            [[buffer(2)]],
+                                    device const PrairieSubTile *tiles            [[buffer(2)]],
                                     device const uint *tile_indices            [[buffer(3)]],
-                                    constant SiloSubParams &p                  [[buffer(4)]],
+                                    constant PrairieSubParams &p                  [[buffer(4)]],
                                     uint2 tg_id [[threadgroup_position_in_grid]],
                                     uint2 lid   [[thread_position_in_threadgroup]])
 {
     if (tg_id.x >= p.num_tiles)
         return;
 
-    SiloSubTile tile = tiles[tg_id.x];
+    PrairieSubTile tile = tiles[tg_id.x];
     uint x0 = uint(tile.tx) * 16u + (lid.x << 1);
     uint y0 = uint(tile.ty) * 16u + (lid.y << 1);
     if (x0 >= p.frame_w || y0 >= p.frame_h)
@@ -95,7 +95,7 @@ kernel void silo_sub_blend_tiles_rw(texture2d<half, access::read_write> tex_y  [
     bool touched = false;
 
     for (uint k = 0; k < tile.list_count; k++) {
-        SiloSubRect r = rects[tile_indices[tile.list_offset + k]];
+        PrairieSubRect r = rects[tile_indices[tile.list_offset + k]];
         if (x0 + 1u < r.dst_x || x0 >= r.dst_x + r.w ||
             y0 + 1u < r.dst_y || y0 >= r.dst_y + r.h)
             continue;
@@ -136,22 +136,22 @@ kernel void silo_sub_blend_tiles_rw(texture2d<half, access::read_write> tex_y  [
  * Portable fallback for GPUs without MTLReadWriteTextureTier2:
  * reads background from src_y/src_uv and writes blended tiles into pre-blitted dst_y/dst_uv.
  */
-kernel void silo_sub_blend_tiles_ro(texture2d<half, access::read>  src_y  [[texture(0)]],
+kernel void prairie_sub_blend_tiles_ro(texture2d<half, access::read>  src_y  [[texture(0)]],
                                     texture2d<half, access::read>  src_uv [[texture(1)]],
                                     texture2d<half, access::write> dst_y  [[texture(2)]],
                                     texture2d<half, access::write> dst_uv [[texture(3)]],
-                                    device const SiloSubRect *rects       [[buffer(0)]],
+                                    device const PrairieSubRect *rects       [[buffer(0)]],
                                     device const uchar *alpha_buf         [[buffer(1)]],
-                                    device const SiloSubTile *tiles       [[buffer(2)]],
+                                    device const PrairieSubTile *tiles       [[buffer(2)]],
                                     device const uint *tile_indices       [[buffer(3)]],
-                                    constant SiloSubParams &p             [[buffer(4)]],
+                                    constant PrairieSubParams &p             [[buffer(4)]],
                                     uint2 tg_id [[threadgroup_position_in_grid]],
                                     uint2 lid   [[thread_position_in_threadgroup]])
 {
     if (tg_id.x >= p.num_tiles)
         return;
 
-    SiloSubTile tile = tiles[tg_id.x];
+    PrairieSubTile tile = tiles[tg_id.x];
     uint x0 = uint(tile.tx) * 16u + (lid.x << 1);
     uint y0 = uint(tile.ty) * 16u + (lid.y << 1);
     if (x0 >= p.frame_w || y0 >= p.frame_h)
@@ -170,7 +170,7 @@ kernel void silo_sub_blend_tiles_ro(texture2d<half, access::read>  src_y  [[text
     bool touched = false;
 
     for (uint k = 0; k < tile.list_count; k++) {
-        SiloSubRect r = rects[tile_indices[tile.list_offset + k]];
+        PrairieSubRect r = rects[tile_indices[tile.list_offset + k]];
         if (x0 + 1u < r.dst_x || x0 >= r.dst_x + r.w ||
             y0 + 1u < r.dst_y || y0 >= r.dst_y + r.h)
             continue;

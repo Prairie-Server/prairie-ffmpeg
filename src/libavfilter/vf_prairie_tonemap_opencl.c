@@ -1,5 +1,5 @@
 /*
- * Silo high-speed GPU 3D-LUT OpenCL HDR-to-SDR tone mapping filter
+ * Prairie high-speed GPU 3D-LUT OpenCL HDR-to-SDR tone mapping filter
  * with optional fused downscale (w/h) and 16-slot LRU 3D-LUT cache.
  *
  * Uses portable OpenCL 1.2 staging buffer -> clEnqueueCopyBufferToImage
@@ -31,14 +31,14 @@
 #include "opencl.h"
 #include "video.h"
 
-#include "silo_color.h"
-#include "silo_ff_common.h"
+#include "prairie_color.h"
+#include "prairie_ff_common.h"
 
-extern const char *ff_source_silo_tonemap_cl;
+extern const char *ff_source_prairie_tonemap_cl;
 
-#define SILO_OCL_LUT_CACHE_SIZE      16
-#define SILO_OCL_DOVI_LUT_CACHE_SIZE 4
-#define SILO_OCL_DOVI_LUT_MAX_DIM    65
+#define PRAIRIE_OCL_LUT_CACHE_SIZE      16
+#define PRAIRIE_OCL_DOVI_LUT_CACHE_SIZE 4
+#define PRAIRIE_OCL_DOVI_LUT_MAX_DIM    65
 
 static const enum AVPixelFormat supported_in_formats[] = {
     AV_PIX_FMT_P010,
@@ -54,18 +54,18 @@ static const enum AVPixelFormat supported_out_formats[] = {
     AV_PIX_FMT_YUV420P,
 };
 
-typedef struct SiloOCLLutEntry {
+typedef struct PrairieOCLLutEntry {
     uint64_t hash;
     uint64_t last_used;
     cl_mem   image3d;
     int      lut_size;
     int      is_dovi_pq_rgb_in;
-} SiloOCLLutEntry;
+} PrairieOCLLutEntry;
 
-typedef struct SiloTonemapOpenCLContext {
+typedef struct PrairieTonemapOpenCLContext {
     OpenCLFilterContext ocf;
 
-    SiloTonemapOptions opt;
+    PrairieTonemapOptions opt;
     enum AVPixelFormat format;
 
     enum AVPixelFormat in_fmt;
@@ -82,11 +82,11 @@ typedef struct SiloTonemapOpenCLContext {
     int lut_size;
     float norm_scale;
 
-    SiloColorState    color_state;
-    SiloColorResolved resolved_staging;
+    PrairieColorState    color_state;
+    PrairieColorResolved resolved_staging;
     int               last_desc_valid;
-    SiloFrameColorDesc last_desc;
-    SiloColorResolved  last_resolved;
+    PrairieFrameColorDesc last_desc;
+    PrairieColorResolved  last_resolved;
     int               uploaded_params_valid;
     uint64_t          uploaded_params_hash;
 
@@ -127,8 +127,8 @@ typedef struct SiloTonemapOpenCLContext {
     int              uv_tables_valid;
     enum AVChromaLocation uv_tables_chroma_loc;
 
-    SiloOCLLutEntry  lut_cache[SILO_OCL_LUT_CACHE_SIZE];
-    SiloOCLLutEntry  dovi_pq_cache[SILO_OCL_DOVI_LUT_CACHE_SIZE];
+    PrairieOCLLutEntry  lut_cache[PRAIRIE_OCL_LUT_CACHE_SIZE];
+    PrairieOCLLutEntry  dovi_pq_cache[PRAIRIE_OCL_DOVI_LUT_CACHE_SIZE];
     uint64_t         lru_counter;
 
     /* Intel block-IO path (see bio_setup) */
@@ -145,7 +145,7 @@ typedef struct SiloTonemapOpenCLContext {
         cl_kernel  k_vdv, k_final_dv;
         cl_mem     img_dv[3];
     } bio;
-} SiloTonemapOpenCLContext;
+} PrairieTonemapOpenCLContext;
 
 static void bio_free(AVFilterContext *avctx);
 
@@ -158,34 +158,34 @@ static int format_in_list(enum AVPixelFormat fmt,
     return 0;
 }
 
-static int resolve_lut_size(const SiloTonemapOptions *opt)
+static int resolve_lut_size(const PrairieTonemapOptions *opt)
 {
     if (opt->lut_size >= 17 && opt->lut_size <= 65)
         return opt->lut_size;
-    if (opt->quality == SILO_QUALITY_FAST)
+    if (opt->quality == PRAIRIE_QUALITY_FAST)
         return 49;
     return 65;
 }
 
-static av_cold int silo_tonemap_opencl_init(AVFilterContext *avctx)
+static av_cold int prairie_tonemap_opencl_init(AVFilterContext *avctx)
 {
-    SiloTonemapOpenCLContext *ctx = avctx->priv;
-    int err = silo_ff_validate_options(avctx, &ctx->opt);
+    PrairieTonemapOpenCLContext *ctx = avctx->priv;
+    int err = prairie_ff_validate_options(avctx, &ctx->opt);
     if (err < 0)
         return err;
     err = ff_opencl_filter_init(avctx);
     if (err < 0)
         return err;
-    silo_color_state_init(&ctx->color_state);
+    prairie_color_state_init(&ctx->color_state);
     return 0;
 }
 
-static void silo_tonemap_opencl_release_cl(AVFilterContext *avctx)
+static void prairie_tonemap_opencl_release_cl(AVFilterContext *avctx)
 {
-    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    PrairieTonemapOpenCLContext *ctx = avctx->priv;
     cl_int cle;
 
-    for (int i = 0; i < SILO_OCL_LUT_CACHE_SIZE; i++) {
+    for (int i = 0; i < PRAIRIE_OCL_LUT_CACHE_SIZE; i++) {
         CL_RELEASE_MEMORY(ctx->lut_cache[i].image3d);
         ctx->lut_cache[i].image3d = NULL;
         ctx->lut_cache[i].hash = 0;
@@ -193,7 +193,7 @@ static void silo_tonemap_opencl_release_cl(AVFilterContext *avctx)
         ctx->lut_cache[i].lut_size = 0;
         ctx->lut_cache[i].is_dovi_pq_rgb_in = 0;
     }
-    for (int i = 0; i < SILO_OCL_DOVI_LUT_CACHE_SIZE; i++) {
+    for (int i = 0; i < PRAIRIE_OCL_DOVI_LUT_CACHE_SIZE; i++) {
         CL_RELEASE_MEMORY(ctx->dovi_pq_cache[i].image3d);
         ctx->dovi_pq_cache[i].image3d = NULL;
         ctx->dovi_pq_cache[i].hash = 0;
@@ -290,9 +290,9 @@ static void silo_tonemap_opencl_release_cl(AVFilterContext *avctx)
     ctx->initialised = 0;
 }
 
-static av_cold void silo_tonemap_opencl_uninit(AVFilterContext *avctx)
+static av_cold void prairie_tonemap_opencl_uninit(AVFilterContext *avctx)
 {
-    silo_tonemap_opencl_release_cl(avctx);
+    prairie_tonemap_opencl_release_cl(avctx);
     ff_opencl_filter_uninit(avctx);
 }
 
@@ -301,9 +301,9 @@ static av_cold void silo_tonemap_opencl_uninit(AVFilterContext *avctx)
  * "-cl-unsafe-math-optimizations" (which ff_opencl_filter_load_program adds
  * unconditionally and which triggers Intel IGC 2.34.x pow/math miscompiles).
  */
-static int silo_opencl_load_program(AVFilterContext *avctx, const char *src)
+static int prairie_opencl_load_program(AVFilterContext *avctx, const char *src)
 {
-    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    PrairieTonemapOpenCLContext *ctx = avctx->priv;
     cl_int cle;
 
     ctx->ocf.program = clCreateProgramWithSource(ctx->ocf.hwctx->context,
@@ -350,7 +350,7 @@ static uint64_t ocl_fnv1a_bytes(const void *data, size_t len)
     return h;
 }
 
-static uint64_t compute_gamut_lut_hash(const SiloColorResolved *r)
+static uint64_t compute_gamut_lut_hash(const PrairieColorResolved *r)
 {
     uint64_t h = 14695981039346656037ULL;
     h ^= ocl_fnv1a_bytes(r->src_lms_to_rgb, sizeof(r->src_lms_to_rgb));
@@ -370,14 +370,14 @@ static uint64_t compute_gamut_lut_hash(const SiloColorResolved *r)
 
 /* Requires ctx->params_buf to already hold *resolved */
 static int ensure_gamut_lut_cl(AVFilterContext *avctx,
-                               const SiloColorResolved *resolved,
+                               const PrairieColorResolved *resolved,
                                cl_mem *out_gamut_img)
 {
-    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    PrairieTonemapOpenCLContext *ctx = avctx->priv;
     cl_int cle;
     int err;
 
-    if (!resolved->need_gamut_map || resolved->gamut_mode != SILO_GAMUT_PERCEPTUAL) {
+    if (!resolved->need_gamut_map || resolved->gamut_mode != PRAIRIE_GAMUT_PERCEPTUAL) {
         *out_gamut_img = ctx->dummy_gamut_img;
         return 0;
     }
@@ -426,7 +426,7 @@ static int ensure_gamut_lut_cl(AVFilterContext *avctx,
         cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_gamut_lut_gen,
                                      1, NULL, &global_sz, &local_sz,
                                      0, NULL, NULL);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_gamut_lut_gen_cl: %d.\n", cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue prairie_gamut_lut_gen_cl: %d.\n", cle);
     }
 
     {
@@ -468,7 +468,7 @@ static int build_bilinear_table_cl(AVFilterContext *avctx,
                                    float shift, float scale_mult,
                                    cl_mem *out_spans, cl_mem *out_taps)
 {
-    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    PrairieTonemapOpenCLContext *ctx = avctx->priv;
     const float scale  = (float)in_dim / (float)out_dim;
     const float fs     = fmaxf(scale, 1.0f);
     const float inv_fs = 1.0f / fs;
@@ -587,7 +587,7 @@ static int build_dovi_h_table_cl(AVFilterContext *avctx,
                                  int in_w, int out_w,
                                  cl_mem *out_spans, cl_mem *out_weights)
 {
-    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    PrairieTonemapOpenCLContext *ctx = avctx->priv;
     const float scale  = (float)in_w / (float)out_w;
     const float fs     = fmaxf(scale, 1.0f);
     const float inv_fs = 1.0f / fs;
@@ -673,7 +673,7 @@ done:
 
 static int ensure_dovi_cl_resources(AVFilterContext *avctx)
 {
-    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    PrairieTonemapOpenCLContext *ctx = avctx->priv;
     cl_int cle;
     int err;
 
@@ -722,17 +722,17 @@ fail:
  * the usual targets); every other case keeps the generic kernels.
  * ========================================================================== */
 
-#define SILO_BIO_G        4     /* output pixels per lane in the horizontal pass */
-#define SILO_BIO_MAX_TAPS 32
+#define PRAIRIE_BIO_G        4     /* output pixels per lane in the horizontal pass */
+#define PRAIRIE_BIO_MAX_TAPS 32
 
-typedef struct SiloBioTaps {
+typedef struct PrairieBioTaps {
     int   start;
     int   n;
-    float w[SILO_BIO_MAX_TAPS];
-} SiloBioTaps;
+    float w[PRAIRIE_BIO_MAX_TAPS];
+} PrairieBioTaps;
 
 /* Same construction as build_bilinear_table_cl(), without the bilinear folding. Zero-weight ends are trimmed. */
-static int bio_taps(int in_dim, int out_dim, float shift, int o, SiloBioTaps *t)
+static int bio_taps(int in_dim, int out_dim, float shift, int o, PrairieBioTaps *t)
 {
     const float scale  = (float)in_dim / (float)out_dim;
     const float fs     = fmaxf(scale, 1.0f);
@@ -741,11 +741,11 @@ static int bio_taps(int in_dim, int out_dim, float shift, int o, SiloBioTaps *t)
     const float c      = ((float)o + 0.5f) * scale - 0.5f + shift;
     const int i0 = (int)ceilf(c - rad);
     const int i1 = (int)floorf(c + rad);
-    float w[SILO_BIO_MAX_TAPS + 8];
+    float w[PRAIRIE_BIO_MAX_TAPS + 8];
     float wsum = 0.0f;
     int n = i1 - i0 + 1, a = 0, b;
 
-    if (n < 1 || n > SILO_BIO_MAX_TAPS)
+    if (n < 1 || n > PRAIRIE_BIO_MAX_TAPS)
         return AVERROR(EINVAL);
     for (int k = 0; k < n; k++) {
         w[k] = ocl_mitchell_w((c - (float)(i0 + k)) * inv_fs);
@@ -767,7 +767,7 @@ static int bio_taps(int in_dim, int out_dim, float shift, int o, SiloBioTaps *t)
 /* The taps must repeat every `period` outputs with a source advance of `adv`. */
 static int bio_periodic(int in_dim, int out_dim, float shift, int period, int adv)
 {
-    SiloBioTaps a, b;
+    PrairieBioTaps a, b;
     for (int o = 0; o + period < out_dim; o++) {
         if (bio_taps(in_dim, out_dim, shift, o, &a) < 0 ||
             bio_taps(in_dim, out_dim, shift, o + period, &b) < 0)
@@ -809,7 +809,7 @@ static int bio_edge_rows(int first, int in_dim, int sel[8])
 static int bio_gen_vpass(AVBPrint *bp, const char *src, const char *dst, int in_dim, int out_dim, float shift,
                          int R, float code_scale)
 {
-    SiloBioTaps t[8];
+    PrairieBioTaps t[8];
     int base = INT_MAX, top = INT_MIN, nrd;
     const int adv = (int)((int64_t)in_dim * R / out_dim);
     const int groups = out_dim / R;
@@ -870,7 +870,7 @@ static int bio_gen_vpass(AVBPrint *bp, const char *src, const char *dst, int in_
     return 0;
 }
 
-static const char silo_bio_prelude[] =
+static const char prairie_bio_prelude[] =
     "#pragma OPENCL EXTENSION cl_intel_media_block_io : enable\n"
     "#pragma OPENCL EXTENSION cl_intel_subgroups : enable\n"
     "#pragma OPENCL EXTENSION cl_khr_fp16 : enable\n"
@@ -892,9 +892,9 @@ static const char silo_bio_prelude[] =
 
 /* 4:4:4 -> 4:2:0 with the same 8-tap vertical and 7-tap horizontal Mitchell as the generic kernel.
  * Layout of the tone-mapped chroma planes: column = group of 4 pixels, row = 4 * line + pixel in group. */
-static const char silo_bio_c420[] =
+static const char prairie_bio_c420[] =
     "__attribute__((intel_reqd_sub_group_size(16)))\n"
-    "__kernel void silo_bio_c420_v(__read_only image2d_t tmu, __read_only image2d_t tmv,\n"
+    "__kernel void prairie_bio_c420_v(__read_only image2d_t tmu, __read_only image2d_t tmv,\n"
     "                              __write_only image2d_t tvu, __write_only image2d_t tvv, int lmax)\n{\n"
     "    const int xb = ((int)get_global_id(0) - (int)get_sub_group_local_id()) * 2;\n"
     "    const int cy = get_global_id(1);\n"
@@ -930,7 +930,7 @@ static const char silo_bio_c420[] =
     "    return (float2)(e, o);\n"
     "}\n"
     "__attribute__((intel_reqd_sub_group_size(8)))\n"
-    "__kernel void silo_bio_c420_h(__read_only image2d_t tvu, __read_only image2d_t tvv, __write_only image2d_t duv, int gmax)\n{\n"
+    "__kernel void prairie_bio_c420_h(__read_only image2d_t tvu, __read_only image2d_t tvv, __write_only image2d_t duv, int gmax)\n{\n"
     "    const int g = get_global_id(0), cy = get_global_id(1);\n"
     "    const int g0 = g - (int)get_sub_group_local_id();\n"
     "    const float2 u = clamp(bio_c420h(tvu, g0 * 2, cy, g, gmax), 0.0f, 1.0f);\n"
@@ -958,7 +958,7 @@ static int bio_chroma_terms(int par, float shift, int *d, float *w)
  * Every source pixel goes through the reshaping LUT once; the PQ R'G'B' result is filtered vertically. */
 static int bio_gen_vdv(AVBPrint *bp, int in_h, int out_h, int in_cw, int R, float shift_x, float shift_y)
 {
-    SiloBioTaps t[8];
+    PrairieBioTaps t[8];
     int base = INT_MAX, top = INT_MIN, span, ny, nc, cbase, ctop;
     int vd[2][2], hd[2][2], vn[2], hn[2];
     float vw[2][2], hw[2][2];
@@ -991,7 +991,7 @@ static int bio_gen_vdv(AVBPrint *bp, int in_h, int out_h, int in_cw, int R, floa
 
     av_bprintf(bp,
         "__attribute__((intel_reqd_sub_group_size(8)))\n"
-        "__kernel void silo_bio_vdv(__read_only image2d_t sy, __read_only image2d_t suv, __read_only image3d_t dlut,\n"
+        "__kernel void prairie_bio_vdv(__read_only image2d_t sy, __read_only image2d_t suv, __read_only image3d_t dlut,\n"
         "                           __write_only image2d_t dr, __write_only image2d_t dg, __write_only image2d_t db,\n"
         "                           float4 ds, float4 dof)\n{\n"
         "    const int c  = get_global_id(0);\n"
@@ -1085,16 +1085,16 @@ static int bio_gen_vdv(AVBPrint *bp, int in_h, int out_h, int in_cw, int R, floa
     return 0;
 }
 
-/* Horizontal pass + 3D LUT: lane = SILO_BIO_G adjacent output pixels. */
+/* Horizontal pass + 3D LUT: lane = PRAIRIE_BIO_G adjacent output pixels. */
 static int bio_gen_final(AVBPrint *bp, int in_w, int in_cw, int out_w, float shift_x, int dv)
 {
-    SiloBioTaps ly[SILO_BIO_G], lc[SILO_BIO_G];
-    const int adv_l = (int)((int64_t)in_w  * SILO_BIO_G / out_w);   /* luma samples per lane */
-    const int adv_c = (int)((int64_t)in_cw * SILO_BIO_G / out_w);   /* chroma pixels per lane */
+    PrairieBioTaps ly[PRAIRIE_BIO_G], lc[PRAIRIE_BIO_G];
+    const int adv_l = (int)((int64_t)in_w  * PRAIRIE_BIO_G / out_w);   /* luma samples per lane */
+    const int adv_c = (int)((int64_t)in_cw * PRAIRIE_BIO_G / out_w);   /* chroma pixels per lane */
     int lmin = INT_MAX, lmax = INT_MIN, cmin = INT_MAX, cmax = INT_MIN;
     int lbase, ln, cbase, cn;
 
-    for (int j = 0; j < SILO_BIO_G; j++) {
+    for (int j = 0; j < PRAIRIE_BIO_G; j++) {
         if (bio_taps(in_w, out_w, 0.0f, j, &ly[j]) < 0 || bio_taps(in_cw, out_w, shift_x, j, &lc[j]) < 0)
             return AVERROR(EINVAL);
         lmin = FFMIN(lmin, ly[j].start); lmax = FFMAX(lmax, ly[j].start + ly[j].n - 1);
@@ -1108,7 +1108,7 @@ static int bio_gen_final(AVBPrint *bp, int in_w, int in_cw, int out_w, float shi
     if (dv) {
         av_bprintf(bp,
             "__attribute__((intel_reqd_sub_group_size(8)))\n"
-            "__kernel void silo_bio_final_dv(__read_only image2d_t ir, __read_only image2d_t ig, __read_only image2d_t ib,\n"
+            "__kernel void prairie_bio_final_dv(__read_only image2d_t ir, __read_only image2d_t ig, __read_only image2d_t ib,\n"
             "                                __read_only image3d_t lut, __write_only image2d_t dy,\n"
             "                                __write_only image2d_t tmu, __write_only image2d_t tmv, float4 ts, float4 to)\n{\n"
             "    const int g = get_global_id(0), oy = get_global_id(1);\n"
@@ -1117,7 +1117,7 @@ static int bio_gen_final(AVBPrint *bp, int in_w, int in_cw, int out_w, float shi
             const char cn = "rgb"[ch];
             for (int i = 0; i < ln; i++)
                 av_bprintf(bp, "    const float4 t%c%d = bio_ld4(i%c, g * %d + (%d), oy, %d);\n", cn, i, cn, adv_l / 4, lbase + i, in_w / 4 - 1);
-            for (int j = 0; j < SILO_BIO_G; j++) {
+            for (int j = 0; j < PRAIRIE_BIO_G; j++) {
                 av_bprintf(bp, "    const float v%c%d = ", cn, j);
                 for (int k = 0; k < ly[j].n; k++) {
                     const int e = ly[j].start - 4 * lbase + k;
@@ -1126,20 +1126,20 @@ static int bio_gen_final(AVBPrint *bp, int in_w, int in_cw, int out_w, float shi
                 av_bprintf(bp, ";\n");
             }
         }
-        for (int j = 0; j < SILO_BIO_G; j++)
+        for (int j = 0; j < PRAIRIE_BIO_G; j++)
             av_bprintf(bp, "    const float4 o%d = read_imagef(lut, bio_lin, (float4)(fma(vg%d, ts.y, to.y), fma(vb%d, ts.z, to.z), fma(vr%d, ts.x, to.x), 0.0f));\n",
                        j, j, j, j);
     } else {
     av_bprintf(bp,
         "__attribute__((intel_reqd_sub_group_size(8)))\n"
-        "__kernel void silo_bio_final(__read_only image2d_t iy, __read_only image2d_t iuv, __read_only image3d_t lut,\n"
+        "__kernel void prairie_bio_final(__read_only image2d_t iy, __read_only image2d_t iuv, __read_only image3d_t lut,\n"
         "                             __write_only image2d_t dy, __write_only image2d_t tmu, __write_only image2d_t tmv,\n"
         "                             float4 ts, float4 to)\n{\n"
         "    const int g = get_global_id(0), oy = get_global_id(1);\n"
         "    const int g0 = g - (int)get_sub_group_local_id();\n");
     for (int i = 0; i < ln; i++)
         av_bprintf(bp, "    const float4 l%d = bio_ld4(iy, g * %d + (%d), oy, %d);\n", i, adv_l / 4, lbase + i, in_w / 4 - 1);
-    for (int j = 0; j < SILO_BIO_G; j++) {
+    for (int j = 0; j < PRAIRIE_BIO_G; j++) {
         av_bprintf(bp, "    const float y%d = ", j);
         for (int k = 0; k < ly[j].n; k++) {
             const int e = ly[j].start - 4 * lbase + k;
@@ -1149,7 +1149,7 @@ static int bio_gen_final(AVBPrint *bp, int in_w, int in_cw, int out_w, float shi
     }
     for (int i = 0; i < cn; i++)
         av_bprintf(bp, "    const float4 c%d = bio_ld4c(iuv, g * %d + (%d), oy, %d);\n", i, adv_c / 2, cbase + i, in_cw / 2 - 1);
-    for (int j = 0; j < SILO_BIO_G; j++) {
+    for (int j = 0; j < PRAIRIE_BIO_G; j++) {
         av_bprintf(bp, "    const float2 uv%d = ", j);
         for (int k = 0; k < lc[j].n; k++) {
             const int e = lc[j].start - 2 * cbase + k;
@@ -1157,17 +1157,17 @@ static int bio_gen_final(AVBPrint *bp, int in_w, int in_cw, int out_w, float shi
         }
         av_bprintf(bp, ";\n");
     }
-    for (int j = 0; j < SILO_BIO_G; j++)
+    for (int j = 0; j < PRAIRIE_BIO_G; j++)
         av_bprintf(bp, "    const float4 o%d = read_imagef(lut, bio_lin, (float4)(fma(uv%d.x, ts.y, to.y), fma(uv%d.y, ts.z, to.z), fma(y%d, ts.x, to.x), 0.0f));\n",
                    j, j, j, j);
     }
     av_bprintf(bp, "    const uint yy = ");
-    for (int j = 0; j < SILO_BIO_G; j++)
+    for (int j = 0; j < PRAIRIE_BIO_G; j++)
         av_bprintf(bp, "%s((uint)convert_uchar_sat_rte(clamp(o%d.x, 0.0f, 1.0f) * 255.0f) << %d)", j ? " | " : "", j, 8 * j);
     av_bprintf(bp, ";\n    intel_sub_group_media_block_write_ui((int2)(g0 * 4, oy), 8, 1, yy, dy);\n");
     for (int p = 0; p < 2; p++) {
         av_bprintf(bp, "    intel_sub_group_media_block_write_us4((int2)(g0 * 2, oy * 4), 8, 4, (ushort4)(");
-        for (int j = 0; j < SILO_BIO_G; j++)
+        for (int j = 0; j < PRAIRIE_BIO_G; j++)
             av_bprintf(bp, "%sas_ushort(BIO_HALF(o%d.%c))", j ? ", " : "", j, p ? 'z' : 'y');
         av_bprintf(bp, "), %s);\n", p ? "tmv" : "tmu");
     }
@@ -1177,7 +1177,7 @@ static int bio_gen_final(AVBPrint *bp, int in_w, int in_cw, int out_w, float shi
 
 static void bio_free(AVFilterContext *avctx)
 {
-    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    PrairieTonemapOpenCLContext *ctx = avctx->priv;
     cl_int cle;
     CL_RELEASE_KERNEL(ctx->bio.k_vy);     ctx->bio.k_vy = NULL;
     CL_RELEASE_KERNEL(ctx->bio.k_final);  ctx->bio.k_final = NULL;
@@ -1201,7 +1201,7 @@ static void bio_free(AVFilterContext *avctx)
     ctx->bio.state = 0;
 }
 
-static int bio_device_ok(SiloTonemapOpenCLContext *ctx)
+static int bio_device_ok(PrairieTonemapOpenCLContext *ctx)
 {
     size_t len = 0;
     char *ext;
@@ -1223,7 +1223,7 @@ static int bio_device_ok(SiloTonemapOpenCLContext *ctx)
 /* Builds the kernels and intermediates for this geometry and chroma siting. Sets bio.state to 1 (ready) or -1. */
 static void bio_setup(AVFilterContext *avctx, enum AVChromaLocation loc, float shift_x, float shift_y)
 {
-    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    PrairieTonemapOpenCLContext *ctx = avctx->priv;
     const int iw = ctx->in_w, ih = ctx->in_h, ow = ctx->out_w, oh = ctx->out_h;
     const int icw = iw >> 1, ich = ih >> 1;
     const cl_image_format fmt_rgba16f = { .image_channel_order = CL_RGBA, .image_channel_data_type = CL_HALF_FLOAT };
@@ -1259,19 +1259,19 @@ static void bio_setup(AVFilterContext *avctx, enum AVChromaLocation loc, float s
     if (!R)
         return;
     /* horizontal: 4 outputs per lane must advance by whole packed texels */
-    if (((int64_t)iw * SILO_BIO_G) % ow || ((int64_t)icw * SILO_BIO_G) % ow ||
-        (((int64_t)iw * SILO_BIO_G / ow) & 3) || (((int64_t)icw * SILO_BIO_G / ow) & 1))
+    if (((int64_t)iw * PRAIRIE_BIO_G) % ow || ((int64_t)icw * PRAIRIE_BIO_G) % ow ||
+        (((int64_t)iw * PRAIRIE_BIO_G / ow) & 3) || (((int64_t)icw * PRAIRIE_BIO_G / ow) & 1))
         return;
-    if (!bio_periodic(iw, ow, 0.0f, SILO_BIO_G, (int)((int64_t)iw * SILO_BIO_G / ow)) ||
-        !bio_periodic(icw, ow, shift_x, SILO_BIO_G, (int)((int64_t)icw * SILO_BIO_G / ow)))
+    if (!bio_periodic(iw, ow, 0.0f, PRAIRIE_BIO_G, (int)((int64_t)iw * PRAIRIE_BIO_G / ow)) ||
+        !bio_periodic(icw, ow, shift_x, PRAIRIE_BIO_G, (int)((int64_t)icw * PRAIRIE_BIO_G / ow)))
         return;
 
     av_bprint_init(&bp, 0, AV_BPRINT_SIZE_UNLIMITED);
-    av_bprintf(&bp, "%s", silo_bio_prelude);
+    av_bprintf(&bp, "%s", prairie_bio_prelude);
     /* the chroma plane is U,V interleaved: as 16-bit columns it is in_w wide, same vertical filter per column */
     av_bprintf(&bp,
         "__attribute__((intel_reqd_sub_group_size(16)))\n"
-        "__kernel void silo_bio_v(__read_only image2d_t sy, __read_only image2d_t suv,\n"
+        "__kernel void prairie_bio_v(__read_only image2d_t sy, __read_only image2d_t suv,\n"
         "                         __write_only image2d_t dy, __write_only image2d_t duv)\n{\n"
         "    const int xb = ((int)get_global_id(0) - (int)get_sub_group_local_id()) * 2;\n"
         "    const int g1 = (int)get_global_id(1);\n");
@@ -1293,7 +1293,7 @@ static void bio_setup(AVFilterContext *avctx, enum AVChromaLocation loc, float s
         }
         av_bprint_finalize(&dvbp, NULL);
     }
-    av_bprintf(&bp, "%s", silo_bio_c420);
+    av_bprintf(&bp, "%s", prairie_bio_c420);
     if (err < 0 || !av_bprint_is_complete(&bp)) {
         av_bprint_finalize(&bp, NULL);
         return;
@@ -1316,14 +1316,14 @@ static void bio_setup(AVFilterContext *avctx, enum AVChromaLocation loc, float s
         ctx->bio.field = clCreateKernel(ctx->bio.program, name, &cle); \
         if (!ctx->bio.field || cle != CL_SUCCESS) goto unavailable; \
     } while (0)
-    BIO_KERNEL(k_vy,     "silo_bio_v");
-    BIO_KERNEL(k_final,  "silo_bio_final");
-    BIO_KERNEL(k_c420_v, "silo_bio_c420_v");
-    BIO_KERNEL(k_c420_h, "silo_bio_c420_h");
+    BIO_KERNEL(k_vy,     "prairie_bio_v");
+    BIO_KERNEL(k_final,  "prairie_bio_final");
+    BIO_KERNEL(k_c420_v, "prairie_bio_c420_v");
+    BIO_KERNEL(k_c420_h, "prairie_bio_c420_h");
 #undef BIO_KERNEL
     if (ctx->bio.dv_rows) {
-        ctx->bio.k_vdv      = clCreateKernel(ctx->bio.program, "silo_bio_vdv", &cle);
-        ctx->bio.k_final_dv = (cle == CL_SUCCESS) ? clCreateKernel(ctx->bio.program, "silo_bio_final_dv", &cle) : NULL;
+        ctx->bio.k_vdv      = clCreateKernel(ctx->bio.program, "prairie_bio_vdv", &cle);
+        ctx->bio.k_final_dv = (cle == CL_SUCCESS) ? clCreateKernel(ctx->bio.program, "prairie_bio_final_dv", &cle) : NULL;
         ctx->bio.dv_ok      = (ctx->bio.k_vdv && ctx->bio.k_final_dv && cle == CL_SUCCESS);
     }
 
@@ -1351,7 +1351,7 @@ unavailable:
 
 static int bio_run_c420(AVFilterContext *avctx, AVFrame *output)
 {
-    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    PrairieTonemapOpenCLContext *ctx = avctx->priv;
     cl_mem dst_uv = (cl_mem)output->data[1];
     cl_int gmax = ctx->out_w / 4 - 1;
     cl_int lmax = ctx->out_h - 1;
@@ -1369,7 +1369,7 @@ static int bio_run_c420(AVFilterContext *avctx, AVFrame *output)
     CL_SET_KERNEL_ARG(ctx->bio.k_c420_v, a++, cl_mem, &ctx->bio.img[5]);
     CL_SET_KERNEL_ARG(ctx->bio.k_c420_v, a++, cl_int, &lmax);
     cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->bio.k_c420_v, 2, NULL, gw, lw, 0, NULL, NULL);
-    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_bio_c420_v: %d.\n", cle);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue prairie_bio_c420_v: %d.\n", cle);
     lw[0] = 8;
     a = 0;
     CL_SET_KERNEL_ARG(ctx->bio.k_c420_h, a++, cl_mem, &ctx->bio.img[4]);
@@ -1377,7 +1377,7 @@ static int bio_run_c420(AVFilterContext *avctx, AVFrame *output)
     CL_SET_KERNEL_ARG(ctx->bio.k_c420_h, a++, cl_mem, &dst_uv);
     CL_SET_KERNEL_ARG(ctx->bio.k_c420_h, a++, cl_int, &gmax);
     cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->bio.k_c420_h, 2, NULL, gw, lw, 0, NULL, NULL);
-    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_bio_c420_h: %d.\n", cle);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue prairie_bio_c420_h: %d.\n", cle);
     return 0;
 fail:
     return err;
@@ -1386,7 +1386,7 @@ fail:
 static int bio_run_dv(AVFilterContext *avctx, AVFrame *input, AVFrame *output, cl_mem dovi_lut, cl_mem lut3d,
                       cl_float4 dv_scale, cl_float4 dv_offset, cl_float4 tm_scale, cl_float4 tm_offset)
 {
-    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    PrairieTonemapOpenCLContext *ctx = avctx->priv;
     const cl_image_format fmt_rgba16f = { .image_channel_order = CL_RGBA, .image_channel_data_type = CL_HALF_FLOAT };
     cl_mem src_y = (cl_mem)input->data[0], src_uv = (cl_mem)input->data[1];
     cl_mem dst_y = (cl_mem)output->data[0];
@@ -1415,7 +1415,7 @@ static int bio_run_dv(AVFilterContext *avctx, AVFrame *input, AVFrame *output, c
     CL_SET_KERNEL_ARG(ctx->bio.k_vdv, a++, cl_float4, &dv_scale);
     CL_SET_KERNEL_ARG(ctx->bio.k_vdv, a++, cl_float4, &dv_offset);
     cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->bio.k_vdv, 2, NULL, gw, lw, 0, NULL, NULL);
-    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_bio_vdv: %d.\n", cle);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue prairie_bio_vdv: %d.\n", cle);
 
     gw[0] = (size_t)(ctx->out_w / 4); gw[1] = (size_t)ctx->out_h;
     a = 0;
@@ -1429,7 +1429,7 @@ static int bio_run_dv(AVFilterContext *avctx, AVFrame *input, AVFrame *output, c
     CL_SET_KERNEL_ARG(ctx->bio.k_final_dv, a++, cl_float4, &tm_scale);
     CL_SET_KERNEL_ARG(ctx->bio.k_final_dv, a++, cl_float4, &tm_offset);
     cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->bio.k_final_dv, 2, NULL, gw, lw, 0, NULL, NULL);
-    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_bio_final_dv: %d.\n", cle);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue prairie_bio_final_dv: %d.\n", cle);
     return bio_run_c420(avctx, output);
 fail:
     return err;
@@ -1438,7 +1438,7 @@ fail:
 static int bio_run(AVFilterContext *avctx, AVFrame *input, AVFrame *output, cl_mem lut3d,
                    cl_float4 tex_scale, cl_float4 tex_offset)
 {
-    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    PrairieTonemapOpenCLContext *ctx = avctx->priv;
     const int R = ctx->bio.rows;
     cl_mem src_y = (cl_mem)input->data[0], src_uv = (cl_mem)input->data[1];
     cl_mem dst_y = (cl_mem)output->data[0];
@@ -1454,7 +1454,7 @@ static int bio_run(AVFilterContext *avctx, AVFrame *input, AVFrame *output, cl_m
     CL_SET_KERNEL_ARG(ctx->bio.k_vy, 2, cl_mem, &ctx->bio.img[0]);
     CL_SET_KERNEL_ARG(ctx->bio.k_vy, 3, cl_mem, &ctx->bio.img[1]);
     cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->bio.k_vy, 2, NULL, gw, lw, 0, NULL, NULL);
-    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_bio_v: %d.\n", cle);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue prairie_bio_v: %d.\n", cle);
 
     /* horizontal pass + LUT: lanes are groups of 4 output pixels */
     lw[0] = 8; lw[1] = 1;
@@ -1469,23 +1469,23 @@ static int bio_run(AVFilterContext *avctx, AVFrame *input, AVFrame *output, cl_m
     CL_SET_KERNEL_ARG(ctx->bio.k_final, a++, cl_float4, &tex_scale);
     CL_SET_KERNEL_ARG(ctx->bio.k_final, a++, cl_float4, &tex_offset);
     cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->bio.k_final, 2, NULL, gw, lw, 0, NULL, NULL);
-    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_bio_final: %d.\n", cle);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue prairie_bio_final: %d.\n", cle);
 
     return bio_run_c420(avctx, output);
 fail:
     return err;
 }
 
-static int silo_tonemap_opencl_init_cl(AVFilterContext *avctx)
+static int prairie_tonemap_opencl_init_cl(AVFilterContext *avctx)
 {
-    SiloTonemapOpenCLContext *ctx = avctx->priv;
-    const char *src = ff_source_silo_tonemap_cl;
+    PrairieTonemapOpenCLContext *ctx = avctx->priv;
+    const char *src = ff_source_prairie_tonemap_cl;
     const char *apply_name;
     size_t staging_bytes;
     cl_int cle;
     int err;
 
-    err = silo_opencl_load_program(avctx, src);
+    err = prairie_opencl_load_program(avctx, src);
     if (err < 0)
         return err;
 
@@ -1496,16 +1496,16 @@ static int silo_tonemap_opencl_init_cl(AVFilterContext *avctx)
 
     ctx->params_buf = clCreateBuffer(ctx->ocf.hwctx->context,
                                      CL_MEM_READ_ONLY,
-                                     sizeof(SiloColorResolved),
+                                     sizeof(PrairieColorResolved),
                                      NULL, &cle);
     CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to allocate OpenCL params buffer: %d.\n", cle);
 
-    ctx->kernel_gamut_lut_gen = clCreateKernel(ctx->ocf.program, "silo_gamut_lut_gen_cl", &cle);
-    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create silo_gamut_lut_gen_cl kernel: %d.\n", cle);
-    ctx->kernel_dovi_pq_lut_gen = clCreateKernel(ctx->ocf.program, "silo_dovi_pq_lut_gen_cl", &cle);
-    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create silo_dovi_pq_lut_gen_cl kernel: %d.\n", cle);
-    ctx->kernel_lut_gen = clCreateKernel(ctx->ocf.program, "silo_lut_gen_cl", &cle);
-    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create silo_lut_gen_cl kernel: %d.\n", cle);
+    ctx->kernel_gamut_lut_gen = clCreateKernel(ctx->ocf.program, "prairie_gamut_lut_gen_cl", &cle);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create prairie_gamut_lut_gen_cl kernel: %d.\n", cle);
+    ctx->kernel_dovi_pq_lut_gen = clCreateKernel(ctx->ocf.program, "prairie_dovi_pq_lut_gen_cl", &cle);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create prairie_dovi_pq_lut_gen_cl kernel: %d.\n", cle);
+    ctx->kernel_lut_gen = clCreateKernel(ctx->ocf.program, "prairie_lut_gen_cl", &cle);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create prairie_lut_gen_cl kernel: %d.\n", cle);
 
     staging_bytes = (size_t)ctx->lut_size * (size_t)ctx->lut_size * (size_t)ctx->lut_size *
                     4 * sizeof(cl_ushort);
@@ -1536,26 +1536,26 @@ static int silo_tonemap_opencl_init_cl(AVFilterContext *avctx)
     }
 
     if (ctx->use_mitchell_scaled) {
-        const char *huv_name = (ctx->in_planes == 2) ? "silo_mitchell_h_uv_sp_cl"
-                                                     : "silo_mitchell_h_uv_p_cl";
-        const char *c420_name = (ctx->out_planes == 2) ? "silo_chroma_420_mitchell_sp_cl"
-                                                       : "silo_chroma_420_mitchell_p_cl";
-        const char *dv_name  = (ctx->in_planes == 2) ? "silo_dovi_mitchell_h_sp_cl"
-                                                     : "silo_dovi_mitchell_h_p_cl";
+        const char *huv_name = (ctx->in_planes == 2) ? "prairie_mitchell_h_uv_sp_cl"
+                                                     : "prairie_mitchell_h_uv_p_cl";
+        const char *c420_name = (ctx->out_planes == 2) ? "prairie_chroma_420_mitchell_sp_cl"
+                                                       : "prairie_chroma_420_mitchell_p_cl";
+        const char *dv_name  = (ctx->in_planes == 2) ? "prairie_dovi_mitchell_h_sp_cl"
+                                                     : "prairie_dovi_mitchell_h_p_cl";
         int in_ch = (ctx->in_h + 1) >> 1;
 
-        ctx->kernel_mitchell_h_y = clCreateKernel(ctx->ocf.program, "silo_mitchell_h_y_cl", &cle);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create silo_mitchell_h_y_cl kernel: %d.\n", cle);
+        ctx->kernel_mitchell_h_y = clCreateKernel(ctx->ocf.program, "prairie_mitchell_h_y_cl", &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create prairie_mitchell_h_y_cl kernel: %d.\n", cle);
         ctx->kernel_mitchell_h_uv = clCreateKernel(ctx->ocf.program, huv_name, &cle);
         CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create %s kernel: %d.\n", huv_name, cle);
-        ctx->kernel_mitchell_v_tm = clCreateKernel(ctx->ocf.program, "silo_mitchell_v_tonemap_444_cl", &cle);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create silo_mitchell_v_tonemap_444_cl kernel: %d.\n", cle);
+        ctx->kernel_mitchell_v_tm = clCreateKernel(ctx->ocf.program, "prairie_mitchell_v_tonemap_444_cl", &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create prairie_mitchell_v_tonemap_444_cl kernel: %d.\n", cle);
         ctx->kernel_chroma_420 = clCreateKernel(ctx->ocf.program, c420_name, &cle);
         CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create %s kernel: %d.\n", c420_name, cle);
         ctx->kernel_dovi_h = clCreateKernel(ctx->ocf.program, dv_name, &cle);
         CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create %s kernel: %d.\n", dv_name, cle);
-        ctx->kernel_mitchell_v_tm_rgb = clCreateKernel(ctx->ocf.program, "silo_mitchell_v_tonemap_rgb_cl", &cle);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create silo_mitchell_v_tonemap_rgb_cl kernel: %d.\n", cle);
+        ctx->kernel_mitchell_v_tm_rgb = clCreateKernel(ctx->ocf.program, "prairie_mitchell_v_tonemap_rgb_cl", &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create prairie_mitchell_v_tonemap_rgb_cl kernel: %d.\n", cle);
 
         {
             cl_image_format fmt_r = { .image_channel_order = CL_R, .image_channel_data_type = CL_HALF_FLOAT };
@@ -1604,22 +1604,22 @@ static int silo_tonemap_opencl_init_cl(AVFilterContext *avctx)
     } else {
         if (!ctx->is_scaled) {
             if (ctx->in_planes == 2 && ctx->out_planes == 2)
-                apply_name = "silo_apply_1to1_sp_to_sp";
+                apply_name = "prairie_apply_1to1_sp_to_sp";
             else if (ctx->in_planes == 3 && ctx->out_planes == 2)
-                apply_name = "silo_apply_1to1_p_to_sp";
+                apply_name = "prairie_apply_1to1_p_to_sp";
             else if (ctx->in_planes == 2 && ctx->out_planes == 3)
-                apply_name = "silo_apply_1to1_sp_to_p";
+                apply_name = "prairie_apply_1to1_sp_to_p";
             else
-                apply_name = "silo_apply_1to1_p_to_p";
+                apply_name = "prairie_apply_1to1_p_to_p";
         } else {
             if (ctx->in_planes == 2 && ctx->out_planes == 2)
-                apply_name = "silo_apply_scale_sp_to_sp";
+                apply_name = "prairie_apply_scale_sp_to_sp";
             else if (ctx->in_planes == 3 && ctx->out_planes == 2)
-                apply_name = "silo_apply_scale_p_to_sp";
+                apply_name = "prairie_apply_scale_p_to_sp";
             else if (ctx->in_planes == 2 && ctx->out_planes == 3)
-                apply_name = "silo_apply_scale_sp_to_p";
+                apply_name = "prairie_apply_scale_sp_to_p";
             else
-                apply_name = "silo_apply_scale_p_to_p";
+                apply_name = "prairie_apply_scale_p_to_p";
         }
 
         ctx->kernel_apply = clCreateKernel(ctx->ocf.program, apply_name, &cle);
@@ -1630,16 +1630,16 @@ static int silo_tonemap_opencl_init_cl(AVFilterContext *avctx)
     return 0;
 
 fail:
-    silo_tonemap_opencl_release_cl(avctx);
+    prairie_tonemap_opencl_release_cl(avctx);
     return err;
 }
 
-static int silo_tonemap_opencl_config_output(AVFilterLink *outlink)
+static int prairie_tonemap_opencl_config_output(AVFilterLink *outlink)
 {
     AVFilterContext *avctx = outlink->src;
     AVFilterLink *inlink = avctx->inputs[0];
     FilterLink *inl = ff_filter_link(inlink);
-    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    PrairieTonemapOpenCLContext *ctx = avctx->priv;
     AVHWFramesContext *in_frames_ctx;
     enum AVPixelFormat in_fmt, out_fmt;
     const AVPixFmtDescriptor *in_desc, *out_desc;
@@ -1647,7 +1647,7 @@ static int silo_tonemap_opencl_config_output(AVFilterLink *outlink)
     int ret;
 
     if (!inl->hw_frames_ctx) {
-        av_log(avctx, AV_LOG_ERROR, "silo_tonemap_opencl requires an OpenCL hardware frames context.\n");
+        av_log(avctx, AV_LOG_ERROR, "prairie_tonemap_opencl requires an OpenCL hardware frames context.\n");
         return AVERROR(EINVAL);
     }
 
@@ -1684,7 +1684,7 @@ static int silo_tonemap_opencl_config_output(AVFilterLink *outlink)
     /*
      * Compute P010/P012 CL_UNORM_INT16 rescaling factor:
      * For P010, samples are stored as (v10 << 6), read by CL_UNORM_INT16 as
-     * (v10 * 64) / 65535.0, while silo_color expects v10 / 1023.0.
+     * (v10 * 64) / 65535.0, while prairie_color expects v10 / 1023.0.
      * Ratio = 65535.0 / 65472.0.
      */
     depth = in_desc->comp[0].depth;
@@ -1693,7 +1693,7 @@ static int silo_tonemap_opencl_config_output(AVFilterLink *outlink)
     ctx->norm_scale = (float)((double)((1ULL << total_bits) - 1ULL) /
                               (double)(((1ULL << depth) - 1ULL) << shift));
 
-    ret = silo_ff_resolve_scale_dims(inlink->w, inlink->h,
+    ret = prairie_ff_resolve_scale_dims(inlink->w, inlink->h,
                                      ctx->opt.out_w, ctx->opt.out_h,
                                      &ctx->out_w, &ctx->out_h);
     if (ret < 0) {
@@ -1702,12 +1702,12 @@ static int silo_tonemap_opencl_config_output(AVFilterLink *outlink)
         return ret;
     }
     ctx->is_scaled = (ctx->out_w != ctx->in_w || ctx->out_h != ctx->in_h);
-    ctx->use_mitchell_scaled = (ctx->is_scaled && ctx->opt.quality != SILO_QUALITY_FAST);
-    ctx->balanced = (ctx->use_mitchell_scaled && ctx->opt.quality == SILO_QUALITY_BALANCED);
+    ctx->use_mitchell_scaled = (ctx->is_scaled && ctx->opt.quality != PRAIRIE_QUALITY_FAST);
+    ctx->balanced = (ctx->use_mitchell_scaled && ctx->opt.quality == PRAIRIE_QUALITY_BALANCED);
     ctx->last_desc_valid = 0;
 
     if (ctx->initialised)
-        silo_tonemap_opencl_release_cl(avctx);
+        prairie_tonemap_opencl_release_cl(avctx);
 
     ctx->ocf.output_format = out_fmt;
     ctx->ocf.output_width  = ctx->out_w;
@@ -1741,7 +1741,7 @@ static int silo_tonemap_opencl_config_output(AVFilterLink *outlink)
     return 0;
 }
 
-static uint64_t compute_dovi_pq_lut_hash(const SiloColorResolved *r)
+static uint64_t compute_dovi_pq_lut_hash(const PrairieColorResolved *r)
 {
     uint64_t h = 14695981039346656037ULL;
     h ^= ocl_fnv1a_bytes(r->dovi.comp, sizeof(r->dovi.comp));
@@ -1759,12 +1759,12 @@ static uint64_t compute_dovi_pq_lut_hash(const SiloColorResolved *r)
 }
 
 static int get_or_build_dovi_pq_lut3d(AVFilterContext *avctx,
-                                      const SiloColorResolved *resolved,
+                                      const PrairieColorResolved *resolved,
                                       int *out_dim,
                                       cl_mem *out_image3d)
 {
-    SiloTonemapOpenCLContext *ctx = avctx->priv;
-    const int n = FFMIN(ctx->lut_size, SILO_OCL_DOVI_LUT_MAX_DIM);
+    PrairieTonemapOpenCLContext *ctx = avctx->priv;
+    const int n = FFMIN(ctx->lut_size, PRAIRIE_OCL_DOVI_LUT_MAX_DIM);
     uint64_t dhash = compute_dovi_pq_lut_hash(resolved);
     int hit = -1, victim = 0;
     uint64_t oldest = UINT64_MAX;
@@ -1772,7 +1772,7 @@ static int get_or_build_dovi_pq_lut3d(AVFilterContext *avctx,
     int err;
 
     *out_dim = n;
-    for (int i = 0; i < SILO_OCL_DOVI_LUT_CACHE_SIZE; i++) {
+    for (int i = 0; i < PRAIRIE_OCL_DOVI_LUT_CACHE_SIZE; i++) {
         if (ctx->dovi_pq_cache[i].image3d &&
             ctx->dovi_pq_cache[i].lut_size == n &&
             ctx->dovi_pq_cache[i].hash == dhash) {
@@ -1794,7 +1794,7 @@ static int get_or_build_dovi_pq_lut3d(AVFilterContext *avctx,
         return 0;
     }
 
-    SiloOCLLutEntry *slot = &ctx->dovi_pq_cache[victim];
+    PrairieOCLLutEntry *slot = &ctx->dovi_pq_cache[victim];
     if (!slot->image3d || slot->lut_size != n) {
         if (slot->image3d) {
             clReleaseMemObject(slot->image3d);
@@ -1822,7 +1822,7 @@ static int get_or_build_dovi_pq_lut3d(AVFilterContext *avctx,
     if (!ctx->uploaded_params_valid || ctx->uploaded_params_hash != resolved->hash) {
         ctx->resolved_staging = *resolved;
         cle = clEnqueueWriteBuffer(ctx->command_queue, ctx->params_buf, CL_FALSE,
-                                   0, sizeof(SiloColorResolved), &ctx->resolved_staging,
+                                   0, sizeof(PrairieColorResolved), &ctx->resolved_staging,
                                    0, NULL, NULL);
         CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to write OpenCL color params buffer: %d.\n", cle);
         ctx->uploaded_params_hash = resolved->hash;
@@ -1841,7 +1841,7 @@ static int get_or_build_dovi_pq_lut3d(AVFilterContext *avctx,
 
         cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_dovi_pq_lut_gen,
                                      1, NULL, &global_sz, &local_sz, 0, NULL, NULL);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_dovi_pq_lut_gen_cl: %d.\n", cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue prairie_dovi_pq_lut_gen_cl: %d.\n", cle);
     }
 
     {
@@ -1865,11 +1865,11 @@ fail:
 }
 
 static int get_or_build_lut3d(AVFilterContext *avctx,
-                              const SiloColorResolved *resolved,
+                              const PrairieColorResolved *resolved,
                               int is_dovi_pq_rgb_in,
                               cl_mem *out_image3d)
 {
-    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    PrairieTonemapOpenCLContext *ctx = avctx->priv;
     const int n = ctx->lut_size;
     int hit = -1;
     int victim = 0;
@@ -1877,7 +1877,7 @@ static int get_or_build_lut3d(AVFilterContext *avctx,
     cl_int cle;
     int err;
 
-    for (int i = 0; i < SILO_OCL_LUT_CACHE_SIZE; i++) {
+    for (int i = 0; i < PRAIRIE_OCL_LUT_CACHE_SIZE; i++) {
         if (ctx->lut_cache[i].image3d &&
             ctx->lut_cache[i].lut_size == n &&
             ctx->lut_cache[i].is_dovi_pq_rgb_in == is_dovi_pq_rgb_in &&
@@ -1901,7 +1901,7 @@ static int get_or_build_lut3d(AVFilterContext *avctx,
     }
 
     /* Cache miss: allocate 3D RGBA16F image if needed */
-    SiloOCLLutEntry *slot = &ctx->lut_cache[victim];
+    PrairieOCLLutEntry *slot = &ctx->lut_cache[victim];
     if (!slot->image3d || slot->lut_size != n) {
         if (slot->image3d) {
             clReleaseMemObject(slot->image3d);
@@ -1930,7 +1930,7 @@ static int get_or_build_lut3d(AVFilterContext *avctx,
     if (!ctx->uploaded_params_valid || ctx->uploaded_params_hash != resolved->hash) {
         ctx->resolved_staging = *resolved;
         cle = clEnqueueWriteBuffer(ctx->command_queue, ctx->params_buf, CL_FALSE,
-                                   0, sizeof(SiloColorResolved), &ctx->resolved_staging,
+                                   0, sizeof(PrairieColorResolved), &ctx->resolved_staging,
                                    0, NULL, NULL);
         CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to write OpenCL color params buffer: %d.\n", cle);
         ctx->uploaded_params_hash = resolved->hash;
@@ -1959,7 +1959,7 @@ static int get_or_build_lut3d(AVFilterContext *avctx,
         cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_lut_gen,
                                      1, NULL, &global_sz, &local_sz,
                                      0, NULL, NULL);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_lut_gen_cl: %d.\n", cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue prairie_lut_gen_cl: %d.\n", cle);
     }
 
     /* Portable OpenCL 1.2 copy: flat staging buffer -> cached image3d_t */
@@ -1984,14 +1984,14 @@ fail:
     return err;
 }
 
-static int silo_tonemap_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input)
+static int prairie_tonemap_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input)
 {
     AVFilterContext *avctx = inlink->dst;
     AVFilterLink *outlink = avctx->outputs[0];
-    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    PrairieTonemapOpenCLContext *ctx = avctx->priv;
     AVFrame *output = NULL;
-    SiloFrameColorDesc desc;
-    SiloColorResolved resolved;
+    PrairieFrameColorDesc desc;
+    PrairieColorResolved resolved;
     cl_mem lut3d = NULL;
     cl_float4 tex_scale, tex_offset;
     int bio_done = 0;
@@ -2008,7 +2008,7 @@ static int silo_tonemap_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input
     }
 
     if (!ctx->initialised) {
-        err = silo_tonemap_opencl_init_cl(avctx);
+        err = prairie_tonemap_opencl_init_cl(avctx);
         if (err < 0)
             goto fail;
     }
@@ -2030,11 +2030,11 @@ static int silo_tonemap_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input
         output->crop_top = output->crop_bottom = output->crop_left = output->crop_right = 0;
     }
 
-    silo_ff_extract_frame_color_desc(input, ctx->in_fmt, &ctx->opt, &desc);
+    prairie_ff_extract_frame_color_desc(input, ctx->in_fmt, &ctx->opt, &desc);
     if (ctx->last_desc_valid && memcmp(&desc, &ctx->last_desc, sizeof(desc)) == 0) {
         resolved = ctx->last_resolved;
     } else {
-        silo_color_resolve(&ctx->color_state, &desc, &resolved);
+        prairie_color_resolve(&ctx->color_state, &desc, &resolved);
         ctx->last_desc = desc;
         ctx->last_resolved = resolved;
         ctx->last_desc_valid = 1;
@@ -2150,7 +2150,7 @@ static int silo_tonemap_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input
             global_work[1] = FFALIGN((size_t)ctx->in_h,  local_work[1]);
             cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_dovi_h,
                                          2, NULL, global_work, local_work, 0, NULL, NULL);
-            CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_dovi_mitchell_h_cl: %d.\n", cle);
+            CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue prairie_dovi_mitchell_h_cl: %d.\n", cle);
 
             /* 2-columns-per-thread Vertical bilinear-pair Mitchell + 65^3 3D-LUT */
             idx_arg = 0;
@@ -2172,7 +2172,7 @@ static int silo_tonemap_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input
             global_work[1] = FFALIGN((size_t)ctx->out_h, local_work[1]);
             cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_mitchell_v_tm_rgb,
                                          2, NULL, global_work, local_work, 0, NULL, NULL);
-            CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_mitchell_v_tonemap_rgb_cl: %d.\n", cle);
+            CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue prairie_mitchell_v_tonemap_rgb_cl: %d.\n", cle);
             }
         } else {
             if (!ctx->uv_tables_valid || ctx->uv_tables_chroma_loc != input->chroma_location) {
@@ -2227,7 +2227,7 @@ static int silo_tonemap_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input
                 global_work[1] = FFALIGN((size_t)((ctx->in_h + 3) >> 2), local_work[1]);
                 cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_mitchell_h_y,
                                              2, NULL, global_work, local_work, 0, NULL, NULL);
-                CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_mitchell_h_y_cl: %d.\n", cle);
+                CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue prairie_mitchell_h_y_cl: %d.\n", cle);
 
                 /* 4-rows-per-thread Horizontal bilinear-pair Mitchell UV (Tile4-aligned 32x8) */
                 idx_arg = 0;
@@ -2245,7 +2245,7 @@ static int silo_tonemap_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input
                 global_work[1] = FFALIGN((size_t)((in_ch_cl + 3) >> 2), local_work[1]);
                 cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_mitchell_h_uv,
                                              2, NULL, global_work, local_work, 0, NULL, NULL);
-                CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_mitchell_h_uv_cl: %d.\n", cle);
+                CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue prairie_mitchell_h_uv_cl: %d.\n", cle);
 
                 /* 4-columns-per-thread Vertical bilinear-pair Mitchell + 65^3 3D-LUT */
                 local_work[0] = 16;
@@ -2270,7 +2270,7 @@ static int silo_tonemap_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input
                 global_work[1] = FFALIGN((size_t)ctx->out_h, local_work[1]);
                 cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_mitchell_v_tm,
                                              2, NULL, global_work, local_work, 0, NULL, NULL);
-                CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_mitchell_v_tonemap_444_cl: %d.\n", cle);
+                CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue prairie_mitchell_v_tonemap_444_cl: %d.\n", cle);
             }
         }
         /* Single-pass 7x8 Mitchell 4:2:0 chroma downsampling via 5x4 bilinear folding */
@@ -2293,7 +2293,7 @@ static int silo_tonemap_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input
         global_work[1] = FFALIGN((size_t)out_ch_cl, local_work[1]);
         cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_chroma_420,
                                      2, NULL, global_work, local_work, 0, NULL, NULL);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_chroma_420_mitchell_cl: %d.\n", cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue prairie_chroma_420_mitchell_cl: %d.\n", cle);
         }
 
         output->chroma_location = AVCHROMA_LOC_LEFT;
@@ -2384,7 +2384,7 @@ static int silo_tonemap_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input
         cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_apply,
                                      2, NULL, global_work, local_work,
                                      0, NULL, NULL);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue silo_tonemap_opencl apply kernel: %d.\n", cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue prairie_tonemap_opencl apply kernel: %d.\n", cle);
     }
 
     /*
@@ -2395,7 +2395,7 @@ static int silo_tonemap_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input
     cle = clFinish(ctx->command_queue);
     CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to finish OpenCL command queue: %d.\n", cle);
 
-    silo_ff_update_output_frame_props(output, &ctx->opt);
+    prairie_ff_update_output_frame_props(output, &ctx->opt);
     output->colorspace  = outlink->colorspace;
     output->color_range = outlink->color_range;
 
@@ -2410,9 +2410,9 @@ fail:
     return err;
 }
 
-static int silo_tonemap_opencl_query_formats(AVFilterContext *avctx)
+static int prairie_tonemap_opencl_query_formats(AVFilterContext *avctx)
 {
-    SiloTonemapOpenCLContext *ctx = avctx->priv;
+    PrairieTonemapOpenCLContext *ctx = avctx->priv;
     static const enum AVPixelFormat pix_fmts[] = { AV_PIX_FMT_OPENCL, AV_PIX_FMT_NONE };
     AVFilterFormats *formats;
     int ret;
@@ -2441,44 +2441,44 @@ static int silo_tonemap_opencl_query_formats(AVFilterContext *avctx)
     return 0;
 }
 
-static const AVOption silo_tonemap_opencl_options[] = {
-    SILO_TONEMAP_COMMON_OPTIONS(SiloTonemapOpenCLContext, opt),
+static const AVOption prairie_tonemap_opencl_options[] = {
+    PRAIRIE_TONEMAP_COMMON_OPTIONS(PrairieTonemapOpenCLContext, opt),
     { "block_io", "Use the Intel media block-IO kernels for the fused resize when the device supports them",
-      offsetof(SiloTonemapOpenCLContext, opt_block_io), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, SILO_TONEMAP_OPT_FLAGS },
-    { "format", "Output pixel format (nv12 or yuv420p)", offsetof(SiloTonemapOpenCLContext, format),
-      AV_OPT_TYPE_PIXEL_FMT, { .i64 = AV_PIX_FMT_NV12 }, AV_PIX_FMT_NONE, INT_MAX, SILO_TONEMAP_OPT_FLAGS },
+      offsetof(PrairieTonemapOpenCLContext, opt_block_io), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, PRAIRIE_TONEMAP_OPT_FLAGS },
+    { "format", "Output pixel format (nv12 or yuv420p)", offsetof(PrairieTonemapOpenCLContext, format),
+      AV_OPT_TYPE_PIXEL_FMT, { .i64 = AV_PIX_FMT_NV12 }, AV_PIX_FMT_NONE, INT_MAX, PRAIRIE_TONEMAP_OPT_FLAGS },
     { NULL }
 };
 
-AVFILTER_DEFINE_CLASS(silo_tonemap_opencl);
+AVFILTER_DEFINE_CLASS(prairie_tonemap_opencl);
 
-static const AVFilterPad silo_tonemap_opencl_inputs[] = {
+static const AVFilterPad prairie_tonemap_opencl_inputs[] = {
     {
         .name         = "default",
         .type         = AVMEDIA_TYPE_VIDEO,
-        .filter_frame = &silo_tonemap_opencl_filter_frame,
+        .filter_frame = &prairie_tonemap_opencl_filter_frame,
         .config_props = &ff_opencl_filter_config_input,
     },
 };
 
-static const AVFilterPad silo_tonemap_opencl_outputs[] = {
+static const AVFilterPad prairie_tonemap_opencl_outputs[] = {
     {
         .name         = "default",
         .type         = AVMEDIA_TYPE_VIDEO,
-        .config_props = &silo_tonemap_opencl_config_output,
+        .config_props = &prairie_tonemap_opencl_config_output,
     },
 };
 
-const FFFilter ff_vf_silo_tonemap_opencl = {
-    .p.name         = "silo_tonemap_opencl",
-    .p.description  = NULL_IF_CONFIG_SMALL("Silo high-speed GPU 3D-LUT HDR-to-SDR tone mapping (OpenCL)."),
-    .priv_size      = sizeof(SiloTonemapOpenCLContext),
-    .p.priv_class   = &silo_tonemap_opencl_class,
-    .init           = &silo_tonemap_opencl_init,
-    .uninit         = &silo_tonemap_opencl_uninit,
-    FILTER_INPUTS(silo_tonemap_opencl_inputs),
-    FILTER_OUTPUTS(silo_tonemap_opencl_outputs),
-    FILTER_QUERY_FUNC(silo_tonemap_opencl_query_formats),
+const FFFilter ff_vf_prairie_tonemap_opencl = {
+    .p.name         = "prairie_tonemap_opencl",
+    .p.description  = NULL_IF_CONFIG_SMALL("Prairie high-speed GPU 3D-LUT HDR-to-SDR tone mapping (OpenCL)."),
+    .priv_size      = sizeof(PrairieTonemapOpenCLContext),
+    .p.priv_class   = &prairie_tonemap_opencl_class,
+    .init           = &prairie_tonemap_opencl_init,
+    .uninit         = &prairie_tonemap_opencl_uninit,
+    FILTER_INPUTS(prairie_tonemap_opencl_inputs),
+    FILTER_OUTPUTS(prairie_tonemap_opencl_outputs),
+    FILTER_QUERY_FUNC(prairie_tonemap_opencl_query_formats),
     .flags_internal = FF_FILTER_FLAG_HWFRAME_AWARE,
     .p.flags        = AVFILTER_FLAG_HWDEVICE,
 };

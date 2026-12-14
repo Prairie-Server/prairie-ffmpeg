@@ -1,5 +1,5 @@
 /*
- * Silo high-speed pure-SDR CUDA scaling & 10-bit->8-bit dither kernels.
+ * Prairie high-speed pure-SDR CUDA scaling & 10-bit->8-bit dither kernels.
  *
  * Compiled via Clang --enable-cuda-llvm with FFmpeg's compat/cuda/cuda_runtime.h
  * (zero external CUDA SDK headers required).
@@ -21,10 +21,10 @@
 
 #include <stddef.h>
 
-#define SILO_SCALE_FMT_NV12    0
-#define SILO_SCALE_FMT_YUV420P 1
-#define SILO_SCALE_FMT_P010    2
-#define SILO_SCALE_FMT_P016    3
+#define PRAIRIE_SCALE_FMT_NV12    0
+#define PRAIRIE_SCALE_FMT_YUV420P 1
+#define PRAIRIE_SCALE_FMT_P010    2
+#define PRAIRIE_SCALE_FMT_P016    3
 
 static __inline__ __device__ float ss_fminf(float a, float b) { return a < b ? a : b; }
 static __inline__ __device__ float ss_fmaxf(float a, float b) { return a > b ? a : b; }
@@ -78,7 +78,7 @@ static __inline__ __device__ float ss_bayer8x8(int x, int y)
  * directly into weights so FP16 intermediate is always in [0..255] range.
  * ============================================================================ */
 
-extern "C" __global__ void silo_scale_sep_h_combined(
+extern "C" __global__ void prairie_scale_sep_h_combined(
     const unsigned char * __restrict__ src_y,
     const unsigned char * __restrict__ src_u,
     const unsigned char * __restrict__ src_v,
@@ -106,7 +106,7 @@ extern "C" __global__ void silo_scale_sep_h_combined(
 
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
 
-        if (in_fmt == SILO_SCALE_FMT_P010) {
+        if (in_fmt == PRAIRIE_SCALE_FMT_P010) {
             const unsigned short *r0 = (const unsigned short *)(src_y + (size_t)y0 * src_y_stride);
             const unsigned short *r1 = (const unsigned short *)(src_y + (size_t)y1 * src_y_stride);
             const unsigned short *r2 = (const unsigned short *)(src_y + (size_t)y2 * src_y_stride);
@@ -119,7 +119,7 @@ extern "C" __global__ void silo_scale_sep_h_combined(
                 s2 = ss_fmaf(w, (float)(r2[sx] >> 6), s2);
                 s3 = ss_fmaf(w, (float)(r3[sx] >> 6), s3);
             }
-        } else if (in_fmt == SILO_SCALE_FMT_P016) {
+        } else if (in_fmt == PRAIRIE_SCALE_FMT_P016) {
             const unsigned short *r0 = (const unsigned short *)(src_y + (size_t)y0 * src_y_stride);
             const unsigned short *r1 = (const unsigned short *)(src_y + (size_t)y1 * src_y_stride);
             const unsigned short *r2 = (const unsigned short *)(src_y + (size_t)y2 * src_y_stride);
@@ -165,7 +165,7 @@ extern "C" __global__ void silo_scale_sep_h_combined(
         float u0 = 0.0f, v0 = 0.0f, u1 = 0.0f, v1 = 0.0f;
         float u2 = 0.0f, v2 = 0.0f, u3 = 0.0f, v3 = 0.0f;
 
-        if (in_fmt == SILO_SCALE_FMT_P010) {
+        if (in_fmt == PRAIRIE_SCALE_FMT_P010) {
             const ushort2 *r0 = (const ushort2 *)(src_u + (size_t)cy0 * src_u_stride);
             const ushort2 *r1 = (const ushort2 *)(src_u + (size_t)cy1 * src_u_stride);
             const ushort2 *r2 = (const ushort2 *)(src_u + (size_t)cy2 * src_u_stride);
@@ -179,7 +179,7 @@ extern "C" __global__ void silo_scale_sep_h_combined(
                 u2 = ss_fmaf(w, (float)(c2.x >> 6), u2); v2 = ss_fmaf(w, (float)(c2.y >> 6), v2);
                 u3 = ss_fmaf(w, (float)(c3.x >> 6), u3); v3 = ss_fmaf(w, (float)(c3.y >> 6), v3);
             }
-        } else if (in_fmt == SILO_SCALE_FMT_P016) {
+        } else if (in_fmt == PRAIRIE_SCALE_FMT_P016) {
             const ushort2 *r0 = (const ushort2 *)(src_u + (size_t)cy0 * src_u_stride);
             const ushort2 *r1 = (const ushort2 *)(src_u + (size_t)cy1 * src_u_stride);
             const ushort2 *r2 = (const ushort2 *)(src_u + (size_t)cy2 * src_u_stride);
@@ -193,7 +193,7 @@ extern "C" __global__ void silo_scale_sep_h_combined(
                 u2 = ss_fmaf(w, (float)c2.x, u2); v2 = ss_fmaf(w, (float)c2.y, v2);
                 u3 = ss_fmaf(w, (float)c3.x, u3); v3 = ss_fmaf(w, (float)c3.y, v3);
             }
-        } else if (in_fmt == SILO_SCALE_FMT_NV12) {
+        } else if (in_fmt == PRAIRIE_SCALE_FMT_NV12) {
             const uchar2 *r0 = (const uchar2 *)(src_u + (size_t)cy0 * src_u_stride);
             const uchar2 *r1 = (const uchar2 *)(src_u + (size_t)cy1 * src_u_stride);
             const uchar2 *r2 = (const uchar2 *)(src_u + (size_t)cy2 * src_u_stride);
@@ -239,7 +239,7 @@ extern "C" __global__ void silo_scale_sep_h_combined(
  * -> coalesced 64-bit FP16 loads + coalesced 32-bit uint stores + optional Bayer dither!
  * ============================================================================ */
 
-extern "C" __global__ void silo_scale_sep_v_combined(
+extern "C" __global__ void prairie_scale_sep_v_combined(
     const unsigned short * __restrict__ src_hy,
     const ushort2 * __restrict__ src_huv,
     unsigned char * __restrict__ dst_y,
@@ -307,7 +307,7 @@ extern "C" __global__ void silo_scale_sep_v_combined(
 
         int4 sp = vuv_spans[ocy];
         if (ocx0 + 1 < out_cw && ((out_cw & 1) == 0) &&
-            (out_fmt != SILO_SCALE_FMT_NV12 ||
+            (out_fmt != PRAIRIE_SCALE_FMT_NV12 ||
              ((((size_t)dst_u & 3) == 0) && ((dst_u_stride & 3) == 0)))) {
             float u0 = 0.0f, v0 = 0.0f, u1 = 0.0f, v1 = 0.0f;
             for (int k = 0; k < sp.y; k++) {
@@ -327,7 +327,7 @@ extern "C" __global__ void silo_scale_sep_v_combined(
             }
             unsigned int bu0 = ss_f2u8_255(u0), bv0 = ss_f2u8_255(v0);
             unsigned int bu1 = ss_f2u8_255(u1), bv1 = ss_f2u8_255(v1);
-            if (out_fmt == SILO_SCALE_FMT_NV12) {
+            if (out_fmt == PRAIRIE_SCALE_FMT_NV12) {
                 unsigned int packed = bu0 | (bv0 << 8) | (bu1 << 16) | (bv1 << 24);
                 *(unsigned int *)(dst_u + (size_t)ocy * dst_u_stride + (ocx0 << 1)) = packed;
             } else {
@@ -353,7 +353,7 @@ extern "C" __global__ void silo_scale_sep_v_combined(
                 }
                 unsigned char bu = (unsigned char)ss_f2u8_255(u);
                 unsigned char bv = (unsigned char)ss_f2u8_255(v);
-                if (out_fmt == SILO_SCALE_FMT_NV12) {
+                if (out_fmt == PRAIRIE_SCALE_FMT_NV12) {
                     dst_u[(size_t)ocy * dst_u_stride + (ocx << 1)]     = bu;
                     dst_u[(size_t)ocy * dst_u_stride + (ocx << 1) + 1] = bv;
                 } else {
@@ -370,7 +370,7 @@ extern "C" __global__ void silo_scale_sep_v_combined(
  * Coalesced ushort4 reads + 8x8 Bayer dither + coalesced uint32 stores!
  * ============================================================================ */
 
-extern "C" __global__ void silo_scale_1to1_p010_nv12_4x2(
+extern "C" __global__ void prairie_scale_1to1_p010_nv12_4x2(
     const unsigned char * __restrict__ src_y,
     const unsigned char * __restrict__ src_uv,
     unsigned char * __restrict__ dst_y,
@@ -471,9 +471,9 @@ extern "C" __global__ void silo_scale_1to1_p010_nv12_4x2(
 
 static __inline__ __device__ float read_y_8bit_scale(const unsigned char *src_y, int stride, int x, int y, int in_fmt)
 {
-    if (in_fmt == SILO_SCALE_FMT_P010)
+    if (in_fmt == PRAIRIE_SCALE_FMT_P010)
         return (float)(((const unsigned short *)(src_y + (size_t)y * stride))[x] >> 6) * 0.25f;
-    if (in_fmt == SILO_SCALE_FMT_P016)
+    if (in_fmt == PRAIRIE_SCALE_FMT_P016)
         return (float)(((const unsigned short *)(src_y + (size_t)y * stride))[x]) * (1.0f / 256.0f);
     return (float)src_y[(size_t)y * stride + x];
 }
@@ -481,22 +481,22 @@ static __inline__ __device__ float read_y_8bit_scale(const unsigned char *src_y,
 static __inline__ __device__ float2 read_uv_8bit_scale(const unsigned char *src_u, const unsigned char *src_v,
                                                        int su, int sv, int cx, int cy, int in_fmt)
 {
-    if (in_fmt == SILO_SCALE_FMT_P010) {
+    if (in_fmt == PRAIRIE_SCALE_FMT_P010) {
         ushort2 c = ((const ushort2 *)(src_u + (size_t)cy * su))[cx];
         return make_float2((float)(c.x >> 6) * 0.25f, (float)(c.y >> 6) * 0.25f);
     }
-    if (in_fmt == SILO_SCALE_FMT_P016) {
+    if (in_fmt == PRAIRIE_SCALE_FMT_P016) {
         ushort2 c = ((const ushort2 *)(src_u + (size_t)cy * su))[cx];
         return make_float2((float)c.x * (1.0f / 256.0f), (float)c.y * (1.0f / 256.0f));
     }
-    if (in_fmt == SILO_SCALE_FMT_NV12) {
+    if (in_fmt == PRAIRIE_SCALE_FMT_NV12) {
         uchar2 c = ((const uchar2 *)(src_u + (size_t)cy * su))[cx];
         return make_float2((float)c.x, (float)c.y);
     }
     return make_float2((float)src_u[(size_t)cy * su + cx], (float)src_v[(size_t)cy * sv + cx]);
 }
 
-extern "C" __global__ void silo_scale_1to1_generic_2x2(
+extern "C" __global__ void prairie_scale_1to1_generic_2x2(
     const unsigned char * __restrict__ src_y,
     const unsigned char * __restrict__ src_u,
     const unsigned char * __restrict__ src_v,
@@ -530,7 +530,7 @@ extern "C" __global__ void silo_scale_1to1_generic_2x2(
     }
     unsigned char bu = (unsigned char)ss_f2u8_255(uv.x);
     unsigned char bv = (unsigned char)ss_f2u8_255(uv.y);
-    if (out_fmt == SILO_SCALE_FMT_NV12) {
+    if (out_fmt == PRAIRIE_SCALE_FMT_NV12) {
         dst_u[(size_t)cy * dst_u_stride + (cx << 1)]     = bu;
         dst_u[(size_t)cy * dst_u_stride + (cx << 1) + 1] = bv;
     } else {
@@ -578,7 +578,7 @@ static __inline__ __device__ float2 sample_uv_bilerp(const unsigned char *src_u,
         ss_mixf(ss_mixf(c00.y, c10.y, fx), ss_mixf(c01.y, c11.y, fx), fy));
 }
 
-extern "C" __global__ void silo_scale_bilinear_2x2(
+extern "C" __global__ void prairie_scale_bilinear_2x2(
     const unsigned char * __restrict__ src_y,
     const unsigned char * __restrict__ src_u,
     const unsigned char * __restrict__ src_v,
@@ -631,7 +631,7 @@ extern "C" __global__ void silo_scale_bilinear_2x2(
     }
     unsigned char bu = (unsigned char)ss_f2u8_255(uv.x);
     unsigned char bv = (unsigned char)ss_f2u8_255(uv.y);
-    if (out_fmt == SILO_SCALE_FMT_NV12) {
+    if (out_fmt == PRAIRIE_SCALE_FMT_NV12) {
         dst_u[(size_t)ocy * dst_u_stride + (ocx << 1)]     = bu;
         dst_u[(size_t)ocy * dst_u_stride + (ocx << 1) + 1] = bv;
     } else {

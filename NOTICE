@@ -1,9 +1,10 @@
-silo-ffmpeg
-https://github.com/Silo-Server/silo-ffmpeg
+prairie-ffmpeg
+https://github.com/Prairie-Server/prairie-ffmpeg
+Forked from silo-ffmpeg (https://github.com/Silo-Server/silo-ffmpeg) and rebranded.
 
-silo-ffmpeg is a modified version of FFmpeg (https://ffmpeg.org). It is built
+prairie-ffmpeg is a modified version of FFmpeg (https://ffmpeg.org). It is built
 from jellyfin-ffmpeg (https://github.com/jellyfin/jellyfin-ffmpeg), which is
-FFmpeg with the Jellyfin patch series applied, and adds the Silo filters in
+FFmpeg with the Jellyfin patch series applied, and adds the Prairie filters in
 src/libavfilter and encoder patches in patches/. Silo Contributors modified
 it in 2026. The file UPSTREAM.env names the jellyfin-ffmpeg tag each release
 is built on.
@@ -18,9 +19,9 @@ Code adapted from other projects
 libplacebo (LGPL-2.1-or-later)
   https://code.videolan.org/videolan/libplacebo
   The tone-mapping curves, gamut mapping, IPT and LMS color matrices, and
-  Dolby Vision reshaping in src/libavfilter/silo_color.c and silo_color.h,
-  and their ports in vf_silo_tonemap.c, cuda/silo_tonemap.cu,
-  metal/vf_silo_tonemap_vt.metal, and opencl/silo_tonemap.cl, are adapted
+  Dolby Vision reshaping in src/libavfilter/prairie_color.c and prairie_color.h,
+  and their ports in vf_prairie_tonemap.c, cuda/prairie_tonemap.cu,
+  metal/vf_prairie_tonemap_vt.metal, and opencl/prairie_tonemap.cl, are adapted
   from libplacebo v7.351 src/tone_mapping.c, src/gamut_mapping.c, and
   src/colorspace.c. libplacebo's files carry this notice:
 
@@ -34,8 +35,8 @@ libplacebo (LGPL-2.1-or-later)
 FFmpeg libavfilter/vf_subtitles.c (LGPL-2.1-or-later)
   https://ffmpeg.org
   The libass setup, font attachment loading, and subtitle decoding in
-  src/libavfilter/silo_sub_lavf.h, vf_silo_subtitles_cuda.c, and
-  vf_silo_subtitles_vt.m are adapted from vf_subtitles.c:
+  src/libavfilter/prairie_sub_lavf.h, vf_prairie_subtitles_cuda.c, and
+  vf_prairie_subtitles_vt.m are adapted from vf_subtitles.c:
 
     Copyright (c) 2011 Baptiste Coudurier
     Copyright (c) 2011 Stefano Sabatini
@@ -46,7 +47,7 @@ Third-party components in release binaries
 ------------------------------------------
 
 The release tarballs include these components besides FFmpeg. Their license
-texts are in share/licenses/silo-ffmpeg/ inside each tarball.
+texts are in share/licenses/prairie-ffmpeg/ inside each tarball.
 
 - FFmpeg with the jellyfin-ffmpeg patches: GPL-3.0-or-later as configured
   (LGPL-2.1-or-later source). Copyright holders are listed in

@@ -1,5 +1,5 @@
 /*
- * Silo zero-copy VideoToolbox (IOSurface) Apple Silicon Metal SDR scaler.
+ * Prairie zero-copy VideoToolbox (IOSurface) Apple Silicon Metal SDR scaler.
  *
  * Separable 2-pass polyphase Metal compute resampling (Lanczos3 / Lanczos2 /
  * Spline36 / Catmull-Rom / Mitchell-Netravali / Bicubic / Bilinear) directly
@@ -35,25 +35,25 @@
 #include "scale_eval.h"
 #include "video.h"
 
-enum SiloScaleKernel {
-    SILO_KERNEL_LANCZOS3 = 0,
-    SILO_KERNEL_LANCZOS2,
-    SILO_KERNEL_SPLINE36,
-    SILO_KERNEL_CATROM,
-    SILO_KERNEL_MITCHELL,
-    SILO_KERNEL_BICUBIC,
-    SILO_KERNEL_BILINEAR,
-    SILO_KERNEL_COUNT,
+enum PrairieScaleKernel {
+    PRAIRIE_KERNEL_LANCZOS3 = 0,
+    PRAIRIE_KERNEL_LANCZOS2,
+    PRAIRIE_KERNEL_SPLINE36,
+    PRAIRIE_KERNEL_CATROM,
+    PRAIRIE_KERNEL_MITCHELL,
+    PRAIRIE_KERNEL_BICUBIC,
+    PRAIRIE_KERNEL_BILINEAR,
+    PRAIRIE_KERNEL_COUNT,
 };
 
-typedef struct SiloAxisRow {
+typedef struct PrairieAxisRow {
     int32_t  start;
     uint32_t count;
     int32_t  near0;
     int32_t  near1;
-} SiloAxisRow;
+} PrairieAxisRow;
 
-typedef struct SiloScalePassParams {
+typedef struct PrairieScalePassParams {
     uint32_t out_w;
     uint32_t out_h;
     uint32_t stride;
@@ -62,26 +62,26 @@ typedef struct SiloScalePassParams {
     float    out_scale;
     uint32_t is_p010_out;
     uint32_t src_y_off;
-} SiloScalePassParams;
+} PrairieScalePassParams;
 
-typedef struct SiloCopyParams {
+typedef struct PrairieCopyParams {
     uint32_t w;
     uint32_t h;
     float    scale;
     float    dither_scale;
     uint32_t is_p010_out;
-} SiloCopyParams;
+} PrairieCopyParams;
 
-typedef struct SiloAxisTable {
+typedef struct PrairieAxisTable {
     id<MTLBuffer> rows_buf;
     id<MTLBuffer> weights_buf;
     uint32_t      stride;
-} SiloAxisTable;
+} PrairieAxisTable;
 
-extern char ff_vf_silo_scale_vt_metallib_data[];
-extern unsigned int ff_vf_silo_scale_vt_metallib_len;
+extern char ff_vf_prairie_scale_vt_metallib_data[];
+extern unsigned int ff_vf_prairie_scale_vt_metallib_len;
 
-typedef struct SiloScaleVTContext {
+typedef struct PrairieScaleVTContext {
     const AVClass *class;
 
     /* AVOptions */
@@ -118,15 +118,15 @@ typedef struct SiloScaleVTContext {
     CFDictionaryRef             rw_tex_attrs;
 
     /* Precomputed 1D polyphase tables */
-    SiloAxisTable y_h;
-    SiloAxisTable y_v;
-    SiloAxisTable uv_h;
-    SiloAxisTable uv_v;
+    PrairieAxisTable y_h;
+    PrairieAxisTable y_v;
+    PrairieAxisTable uv_h;
+    PrairieAxisTable uv_v;
 
     /* Intermediate Metal textures for 2-pass separable scaling */
     id<MTLTexture> tmp_y;
     id<MTLTexture> tmp_uv;
-} SiloScaleVTContext;
+} PrairieScaleVTContext;
 
 static int sw_format_is_supported(enum AVPixelFormat fmt)
 {
@@ -136,13 +136,13 @@ static int sw_format_is_supported(enum AVPixelFormat fmt)
 static double kernel_radius(int k)
 {
     switch (k) {
-    case SILO_KERNEL_LANCZOS3: return 3.0;
-    case SILO_KERNEL_SPLINE36: return 3.0;
-    case SILO_KERNEL_LANCZOS2: return 2.0;
-    case SILO_KERNEL_CATROM:   return 2.0;
-    case SILO_KERNEL_MITCHELL: return 2.0;
-    case SILO_KERNEL_BICUBIC:  return 2.0;
-    case SILO_KERNEL_BILINEAR: return 1.0;
+    case PRAIRIE_KERNEL_LANCZOS3: return 3.0;
+    case PRAIRIE_KERNEL_SPLINE36: return 3.0;
+    case PRAIRIE_KERNEL_LANCZOS2: return 2.0;
+    case PRAIRIE_KERNEL_CATROM:   return 2.0;
+    case PRAIRIE_KERNEL_MITCHELL: return 2.0;
+    case PRAIRIE_KERNEL_BICUBIC:  return 2.0;
+    case PRAIRIE_KERNEL_BILINEAR: return 1.0;
     default:                   return 3.0;
     }
 }
@@ -175,13 +175,13 @@ static double eval_kernel(int k, double x)
 {
     x = fabs(x);
     switch (k) {
-    case SILO_KERNEL_LANCZOS3:
+    case PRAIRIE_KERNEL_LANCZOS3:
         if (x >= 3.0) return 0.0;
         return eval_sinc(x) * eval_sinc(x / 3.0);
-    case SILO_KERNEL_LANCZOS2:
+    case PRAIRIE_KERNEL_LANCZOS2:
         if (x >= 2.0) return 0.0;
         return eval_sinc(x) * eval_sinc(x / 2.0);
-    case SILO_KERNEL_SPLINE36:
+    case PRAIRIE_KERNEL_SPLINE36:
         if (x < 1.0) {
             return ((13.0 / 11.0 * x - 453.0 / 209.0) * x - 3.0 / 209.0) * x + 1.0;
         } else if (x < 2.0) {
@@ -192,20 +192,20 @@ static double eval_kernel(int k, double x)
             return ((1.0 / 11.0 * t - 45.0 / 209.0) * t + 26.0 / 209.0) * t;
         }
         return 0.0;
-    case SILO_KERNEL_CATROM:
+    case PRAIRIE_KERNEL_CATROM:
         return eval_cubic(x, 0.0, 0.5);
-    case SILO_KERNEL_MITCHELL:
+    case PRAIRIE_KERNEL_MITCHELL:
         return eval_cubic(x, 1.0 / 3.0, 1.0 / 3.0);
-    case SILO_KERNEL_BICUBIC:
+    case PRAIRIE_KERNEL_BICUBIC:
         return eval_cubic(x, 0.0, 0.6);
-    case SILO_KERNEL_BILINEAR:
+    case PRAIRIE_KERNEL_BILINEAR:
         return (x < 1.0) ? (1.0 - x) : 0.0;
     default:
         return 0.0;
     }
 }
 
-static void release_axis_table(SiloAxisTable *t)
+static void release_axis_table(PrairieAxisTable *t)
 {
     ff_objc_release(&t->rows_buf);
     ff_objc_release(&t->weights_buf);
@@ -222,7 +222,7 @@ static int build_axis_table(AVFilterContext *avctx,
                             double shift_in,
                             double shift_out,
                             double bit_scale,
-                            SiloAxisTable *tbl)
+                            PrairieAxisTable *tbl)
 {
     double filter_scale = (ratio > 1.0) ? ratio : 1.0;
     double rad = kernel_radius(kernel_id);
@@ -230,7 +230,7 @@ static int build_axis_table(AVFilterContext *avctx,
     uint32_t max_taps = (uint32_t)ceil(2.0 * support) + 4;
     uint32_t stride = (max_taps + 3u) & ~3u;
 
-    SiloAxisRow *rows = av_calloc(out_dim, sizeof(SiloAxisRow));
+    PrairieAxisRow *rows = av_calloc(out_dim, sizeof(PrairieAxisRow));
     float *weights = av_calloc((size_t)out_dim * stride, sizeof(float));
     double *tmp_w = av_malloc_array(in_dim, sizeof(double));
     if (!rows || !weights || !tmp_w) {
@@ -299,7 +299,7 @@ static int build_axis_table(AVFilterContext *avctx,
 
     release_axis_table(tbl);
     tbl->rows_buf = [dev newBufferWithBytes:rows
-                                     length:(NSUInteger)out_dim * sizeof(SiloAxisRow)
+                                     length:(NSUInteger)out_dim * sizeof(PrairieAxisRow)
                                     options:MTLResourceStorageModeShared];
     tbl->weights_buf = [dev newBufferWithBytes:weights
                                         length:(NSUInteger)out_dim * stride * sizeof(float)
@@ -355,7 +355,7 @@ static int ensure_scale_tables(AVFilterContext *avctx,
                                int src_w, int src_h,
                                int src_cw, int src_ch)
 {
-    SiloScaleVTContext *ctx = avctx->priv;
+    PrairieScaleVTContext *ctx = avctx->priv;
     if (ctx->tables_valid && ctx->chroma_loc == loc &&
         ctx->cur_crop_x == crop_x && ctx->cur_crop_y == crop_y &&
         ctx->cur_src_w == src_w && ctx->cur_src_h == src_h &&
@@ -440,7 +440,7 @@ static id<MTLComputePipelineState> build_pso(AVFilterContext *avctx,
 
 static int init_metal(AVFilterContext *avctx)
 {
-    SiloScaleVTContext *ctx = avctx->priv;
+    PrairieScaleVTContext *ctx = avctx->priv;
     NSError *ns_err = nil;
     dispatch_data_t lib_data = nil;
     CVReturn cv_ret;
@@ -455,14 +455,14 @@ static int init_metal(AVFilterContext *avctx)
         return AVERROR_EXTERNAL;
     }
 
-    lib_data = dispatch_data_create(ff_vf_silo_scale_vt_metallib_data,
-                                    ff_vf_silo_scale_vt_metallib_len,
+    lib_data = dispatch_data_create(ff_vf_prairie_scale_vt_metallib_data,
+                                    ff_vf_prairie_scale_vt_metallib_len,
                                     nil, nil);
     ctx->mtl_library = [ctx->mtl_device newLibraryWithData:lib_data error:&ns_err];
     dispatch_release(lib_data);
     lib_data = nil;
     if (!ctx->mtl_library || ns_err) {
-        av_log(avctx, AV_LOG_ERROR, "Failed to load silo_scale_vt Metal library: %s\n",
+        av_log(avctx, AV_LOG_ERROR, "Failed to load prairie_scale_vt Metal library: %s\n",
                ns_err ? ns_err.description.UTF8String : "unknown");
         return AVERROR_EXTERNAL;
     }
@@ -491,11 +491,11 @@ static int init_metal(AVFilterContext *avctx)
             CFRelease(num);
     }
 
-    ctx->pso_h_y       = build_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"silo_scale_h_y");
-    ctx->pso_v_y       = build_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"silo_scale_v_y");
-    ctx->pso_h_uv      = build_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"silo_scale_h_uv");
-    ctx->pso_v_uv      = build_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"silo_scale_v_uv");
-    ctx->pso_copy_1to1 = build_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"silo_scale_convert_1to1");
+    ctx->pso_h_y       = build_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"prairie_scale_h_y");
+    ctx->pso_v_y       = build_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"prairie_scale_v_y");
+    ctx->pso_h_uv      = build_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"prairie_scale_h_uv");
+    ctx->pso_v_uv      = build_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"prairie_scale_v_uv");
+    ctx->pso_copy_1to1 = build_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"prairie_scale_convert_1to1");
     if (!ctx->pso_h_y || !ctx->pso_v_y || !ctx->pso_h_uv || !ctx->pso_v_uv || !ctx->pso_copy_1to1) {
         err = AVERROR_EXTERNAL;
         return err;
@@ -507,7 +507,7 @@ static int init_metal(AVFilterContext *avctx)
 
 static int ensure_intermediates(AVFilterContext *avctx)
 {
-    SiloScaleVTContext *ctx = avctx->priv;
+    PrairieScaleVTContext *ctx = avctx->priv;
     if (ctx->tmp_y && ctx->tmp_uv)
         return 0;
 
@@ -539,17 +539,17 @@ static int ensure_intermediates(AVFilterContext *avctx)
     return 0;
 }
 
-static av_cold int silo_scale_vt_init(AVFilterContext *avctx)
+static av_cold int prairie_scale_vt_init(AVFilterContext *avctx)
 {
-    SiloScaleVTContext *ctx = avctx->priv;
+    PrairieScaleVTContext *ctx = avctx->priv;
     ctx->chroma_loc = AVCHROMA_LOC_LEFT;
     ctx->tables_valid = 0;
     return 0;
 }
 
-static av_cold void silo_scale_vt_uninit(AVFilterContext *avctx)
+static av_cold void prairie_scale_vt_uninit(AVFilterContext *avctx)
 {
-    SiloScaleVTContext *ctx = avctx->priv;
+    PrairieScaleVTContext *ctx = avctx->priv;
 
     ff_objc_release(&ctx->tmp_y);
     ff_objc_release(&ctx->tmp_uv);
@@ -580,13 +580,13 @@ static av_cold void silo_scale_vt_uninit(AVFilterContext *avctx)
     ctx->metal_initialized = 0;
 }
 
-static int silo_scale_vt_config_output(AVFilterLink *outlink)
+static int prairie_scale_vt_config_output(AVFilterLink *outlink)
 {
     FilterLink *outl = ff_filter_link(outlink);
     AVFilterContext *avctx = outlink->src;
     AVFilterLink *inlink = avctx->inputs[0];
     FilterLink *inl = ff_filter_link(inlink);
-    SiloScaleVTContext *ctx = avctx->priv;
+    PrairieScaleVTContext *ctx = avctx->priv;
     AVHWFramesContext *in_fc, *out_fc;
     enum AVPixelFormat out_sw;
     int err;
@@ -736,11 +736,11 @@ static void copy_color_attachments(CVPixelBufferRef in_pb, CVPixelBufferRef out_
     }
 }
 
-static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
+static int prairie_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
 {
     AVFilterContext *avctx = inlink->dst;
     AVFilterLink *outlink = avctx->outputs[0];
-    SiloScaleVTContext *ctx = avctx->priv;
+    PrairieScaleVTContext *ctx = avctx->priv;
     AVFrame *output = NULL;
     CVMetalTextureRef in_y_cv = NULL, in_uv_cv = NULL;
     CVMetalTextureRef out_y_cv = NULL, out_uv_cv = NULL;
@@ -885,7 +885,7 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                 /* 1:1 uncropped format convert (P010 <-> NV12) */
                 float in_sc  = (ctx->in_sw_fmt  == AV_PIX_FMT_P010) ? (65535.0f / 65280.0f) : 1.0f;
                 float out_sc = (ctx->out_sw_fmt == AV_PIX_FMT_P010) ? (65280.0f / 65535.0f) : 1.0f;
-                SiloCopyParams cp = {
+                PrairieCopyParams cp = {
                     .w            = (uint32_t)ctx->out_w,
                     .h            = (uint32_t)ctx->out_h,
                     .scale        = in_sc * out_sc,
@@ -906,7 +906,7 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                 float ar = (float)ctx->antiring;
 
                 /* Pass 1A: Horizontal Y */
-                SiloScalePassParams p_hy = {
+                PrairieScalePassParams p_hy = {
                     .out_w        = (uint32_t)ctx->out_w,
                     .out_h        = (uint32_t)src_h,
                     .stride       = ctx->y_h.stride,
@@ -926,7 +926,7 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                     threadsPerThreadgroup:tg];
 
                 /* Pass 1B: Horizontal UV */
-                SiloScalePassParams p_huv = {
+                PrairieScalePassParams p_huv = {
                     .out_w        = (uint32_t)(ctx->out_w >> 1),
                     .out_h        = (uint32_t)src_ch,
                     .stride       = ctx->uv_h.stride,
@@ -946,7 +946,7 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                     threadsPerThreadgroup:tg];
 
                 /* Pass 2A: Vertical Y */
-                SiloScalePassParams p_vy = {
+                PrairieScalePassParams p_vy = {
                     .out_w        = (uint32_t)ctx->out_w,
                     .out_h        = (uint32_t)ctx->out_h,
                     .stride       = ctx->y_v.stride,
@@ -966,7 +966,7 @@ static int silo_scale_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                     threadsPerThreadgroup:tg];
 
                 /* Pass 2B: Vertical UV */
-                SiloScalePassParams p_vuv = {
+                PrairieScalePassParams p_vuv = {
                     .out_w        = (uint32_t)(ctx->out_w >> 1),
                     .out_h        = (uint32_t)(ctx->out_h >> 1),
                     .stride       = ctx->uv_v.stride,
@@ -1021,33 +1021,33 @@ fail:
     return err;
 }
 
-#define OFFSET(x) offsetof(SiloScaleVTContext, x)
+#define OFFSET(x) offsetof(PrairieScaleVTContext, x)
 #define FLAGS (AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_FILTERING_PARAM)
-static const AVOption silo_scale_vt_options[] = {
+static const AVOption prairie_scale_vt_options[] = {
     { "w", "Output video width", OFFSET(w_expr), AV_OPT_TYPE_STRING, { .str = "iw" }, 0, 0, FLAGS },
     { "h", "Output video height", OFFSET(h_expr), AV_OPT_TYPE_STRING, { .str = "ih" }, 0, 0, FLAGS },
     { "format", "Output pixel format (nv12 or p010)", OFFSET(out_format), AV_OPT_TYPE_PIXEL_FMT,
         { .i64 = AV_PIX_FMT_NONE }, AV_PIX_FMT_NONE, INT_MAX, FLAGS },
     { "kernel", "Luma resampling kernel", OFFSET(kernel), AV_OPT_TYPE_INT,
-        { .i64 = SILO_KERNEL_LANCZOS3 }, 0, SILO_KERNEL_COUNT - 1, FLAGS, .unit = "kernel" },
-        { "lanczos3", "3-lobe Lanczos windowed sinc", 0, AV_OPT_TYPE_CONST, { .i64 = SILO_KERNEL_LANCZOS3 }, 0, 0, FLAGS, .unit = "kernel" },
-        { "lanczos",  "3-lobe Lanczos windowed sinc", 0, AV_OPT_TYPE_CONST, { .i64 = SILO_KERNEL_LANCZOS3 }, 0, 0, FLAGS, .unit = "kernel" },
-        { "lanczos2", "2-lobe Lanczos windowed sinc", 0, AV_OPT_TYPE_CONST, { .i64 = SILO_KERNEL_LANCZOS2 }, 0, 0, FLAGS, .unit = "kernel" },
-        { "spline36", "Spline36 6-tap piecewise cubic", 0, AV_OPT_TYPE_CONST, { .i64 = SILO_KERNEL_SPLINE36 }, 0, 0, FLAGS, .unit = "kernel" },
-        { "catrom",   "Catmull-Rom cubic (B=0, C=0.5)", 0, AV_OPT_TYPE_CONST, { .i64 = SILO_KERNEL_CATROM }, 0, 0, FLAGS, .unit = "kernel" },
-        { "mitchell", "Mitchell-Netravali cubic (B=1/3, C=1/3)", 0, AV_OPT_TYPE_CONST, { .i64 = SILO_KERNEL_MITCHELL }, 0, 0, FLAGS, .unit = "kernel" },
-        { "bicubic",  "FFmpeg bicubic (B=0, C=0.6)", 0, AV_OPT_TYPE_CONST, { .i64 = SILO_KERNEL_BICUBIC }, 0, 0, FLAGS, .unit = "kernel" },
-        { "bilinear", "Bilinear", 0, AV_OPT_TYPE_CONST, { .i64 = SILO_KERNEL_BILINEAR }, 0, 0, FLAGS, .unit = "kernel" },
+        { .i64 = PRAIRIE_KERNEL_LANCZOS3 }, 0, PRAIRIE_KERNEL_COUNT - 1, FLAGS, .unit = "kernel" },
+        { "lanczos3", "3-lobe Lanczos windowed sinc", 0, AV_OPT_TYPE_CONST, { .i64 = PRAIRIE_KERNEL_LANCZOS3 }, 0, 0, FLAGS, .unit = "kernel" },
+        { "lanczos",  "3-lobe Lanczos windowed sinc", 0, AV_OPT_TYPE_CONST, { .i64 = PRAIRIE_KERNEL_LANCZOS3 }, 0, 0, FLAGS, .unit = "kernel" },
+        { "lanczos2", "2-lobe Lanczos windowed sinc", 0, AV_OPT_TYPE_CONST, { .i64 = PRAIRIE_KERNEL_LANCZOS2 }, 0, 0, FLAGS, .unit = "kernel" },
+        { "spline36", "Spline36 6-tap piecewise cubic", 0, AV_OPT_TYPE_CONST, { .i64 = PRAIRIE_KERNEL_SPLINE36 }, 0, 0, FLAGS, .unit = "kernel" },
+        { "catrom",   "Catmull-Rom cubic (B=0, C=0.5)", 0, AV_OPT_TYPE_CONST, { .i64 = PRAIRIE_KERNEL_CATROM }, 0, 0, FLAGS, .unit = "kernel" },
+        { "mitchell", "Mitchell-Netravali cubic (B=1/3, C=1/3)", 0, AV_OPT_TYPE_CONST, { .i64 = PRAIRIE_KERNEL_MITCHELL }, 0, 0, FLAGS, .unit = "kernel" },
+        { "bicubic",  "FFmpeg bicubic (B=0, C=0.6)", 0, AV_OPT_TYPE_CONST, { .i64 = PRAIRIE_KERNEL_BICUBIC }, 0, 0, FLAGS, .unit = "kernel" },
+        { "bilinear", "Bilinear", 0, AV_OPT_TYPE_CONST, { .i64 = PRAIRIE_KERNEL_BILINEAR }, 0, 0, FLAGS, .unit = "kernel" },
     { "c_kernel", "Chroma resampling kernel (default mitchell to prevent chroma ringing)", OFFSET(c_kernel), AV_OPT_TYPE_INT,
-        { .i64 = SILO_KERNEL_MITCHELL }, -1, SILO_KERNEL_COUNT - 1, FLAGS, .unit = "c_kernel" },
+        { .i64 = PRAIRIE_KERNEL_MITCHELL }, -1, PRAIRIE_KERNEL_COUNT - 1, FLAGS, .unit = "c_kernel" },
         { "auto",     "Match luma kernel", 0, AV_OPT_TYPE_CONST, { .i64 = -1 }, 0, 0, FLAGS, .unit = "c_kernel" },
-        { "lanczos3", "3-lobe Lanczos", 0, AV_OPT_TYPE_CONST, { .i64 = SILO_KERNEL_LANCZOS3 }, 0, 0, FLAGS, .unit = "c_kernel" },
-        { "lanczos2", "2-lobe Lanczos", 0, AV_OPT_TYPE_CONST, { .i64 = SILO_KERNEL_LANCZOS2 }, 0, 0, FLAGS, .unit = "c_kernel" },
-        { "spline36", "Spline36", 0, AV_OPT_TYPE_CONST, { .i64 = SILO_KERNEL_SPLINE36 }, 0, 0, FLAGS, .unit = "c_kernel" },
-        { "catrom",   "Catmull-Rom", 0, AV_OPT_TYPE_CONST, { .i64 = SILO_KERNEL_CATROM }, 0, 0, FLAGS, .unit = "c_kernel" },
-        { "mitchell", "Mitchell-Netravali", 0, AV_OPT_TYPE_CONST, { .i64 = SILO_KERNEL_MITCHELL }, 0, 0, FLAGS, .unit = "c_kernel" },
-        { "bicubic",  "Bicubic", 0, AV_OPT_TYPE_CONST, { .i64 = SILO_KERNEL_BICUBIC }, 0, 0, FLAGS, .unit = "c_kernel" },
-        { "bilinear", "Bilinear", 0, AV_OPT_TYPE_CONST, { .i64 = SILO_KERNEL_BILINEAR }, 0, 0, FLAGS, .unit = "c_kernel" },
+        { "lanczos3", "3-lobe Lanczos", 0, AV_OPT_TYPE_CONST, { .i64 = PRAIRIE_KERNEL_LANCZOS3 }, 0, 0, FLAGS, .unit = "c_kernel" },
+        { "lanczos2", "2-lobe Lanczos", 0, AV_OPT_TYPE_CONST, { .i64 = PRAIRIE_KERNEL_LANCZOS2 }, 0, 0, FLAGS, .unit = "c_kernel" },
+        { "spline36", "Spline36", 0, AV_OPT_TYPE_CONST, { .i64 = PRAIRIE_KERNEL_SPLINE36 }, 0, 0, FLAGS, .unit = "c_kernel" },
+        { "catrom",   "Catmull-Rom", 0, AV_OPT_TYPE_CONST, { .i64 = PRAIRIE_KERNEL_CATROM }, 0, 0, FLAGS, .unit = "c_kernel" },
+        { "mitchell", "Mitchell-Netravali", 0, AV_OPT_TYPE_CONST, { .i64 = PRAIRIE_KERNEL_MITCHELL }, 0, 0, FLAGS, .unit = "c_kernel" },
+        { "bicubic",  "Bicubic", 0, AV_OPT_TYPE_CONST, { .i64 = PRAIRIE_KERNEL_BICUBIC }, 0, 0, FLAGS, .unit = "c_kernel" },
+        { "bilinear", "Bilinear", 0, AV_OPT_TYPE_CONST, { .i64 = PRAIRIE_KERNEL_BILINEAR }, 0, 0, FLAGS, .unit = "c_kernel" },
     { "dither", "Ordered 8x8 Bayer dithering (-1=auto on P010->NV12, 0=off, 1=on)", OFFSET(dither),
         AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 1, FLAGS },
     { "antiring", "Anti-ringing strength (0.0=off .. 1.0=full)", OFFSET(antiring),
@@ -1055,33 +1055,33 @@ static const AVOption silo_scale_vt_options[] = {
     { NULL }
 };
 
-AVFILTER_DEFINE_CLASS(silo_scale_vt);
+AVFILTER_DEFINE_CLASS(prairie_scale_vt);
 
-static const AVFilterPad silo_scale_vt_inputs[] = {
+static const AVFilterPad prairie_scale_vt_inputs[] = {
     {
         .name         = "default",
         .type         = AVMEDIA_TYPE_VIDEO,
-        .filter_frame = silo_scale_vt_filter_frame,
+        .filter_frame = prairie_scale_vt_filter_frame,
     },
 };
 
-static const AVFilterPad silo_scale_vt_outputs[] = {
+static const AVFilterPad prairie_scale_vt_outputs[] = {
     {
         .name         = "default",
         .type         = AVMEDIA_TYPE_VIDEO,
-        .config_props = silo_scale_vt_config_output,
+        .config_props = prairie_scale_vt_config_output,
     },
 };
 
-const FFFilter ff_vf_silo_scale_vt = {
-    .p.name         = "silo_scale_vt",
-    .p.description  = NULL_IF_CONFIG_SMALL("Silo zero-copy Apple Silicon Metal SDR polyphase scaler for VideoToolbox."),
-    .priv_size      = sizeof(SiloScaleVTContext),
-    .p.priv_class   = &silo_scale_vt_class,
-    .init           = silo_scale_vt_init,
-    .uninit         = silo_scale_vt_uninit,
-    FILTER_INPUTS(silo_scale_vt_inputs),
-    FILTER_OUTPUTS(silo_scale_vt_outputs),
+const FFFilter ff_vf_prairie_scale_vt = {
+    .p.name         = "prairie_scale_vt",
+    .p.description  = NULL_IF_CONFIG_SMALL("Prairie zero-copy Apple Silicon Metal SDR polyphase scaler for VideoToolbox."),
+    .priv_size      = sizeof(PrairieScaleVTContext),
+    .p.priv_class   = &prairie_scale_vt_class,
+    .init           = prairie_scale_vt_init,
+    .uninit         = prairie_scale_vt_uninit,
+    FILTER_INPUTS(prairie_scale_vt_inputs),
+    FILTER_OUTPUTS(prairie_scale_vt_outputs),
     FILTER_SINGLE_PIXFMT(AV_PIX_FMT_VIDEOTOOLBOX),
     .flags_internal = FF_FILTER_FLAG_HWFRAME_AWARE,
     .p.flags        = AVFILTER_FLAG_HWDEVICE,

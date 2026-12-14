@@ -1,5 +1,5 @@
 /*
- * Silo zero-copy VideoToolbox (IOSurface) Apple Silicon Metal 3D-LUT HDR-to-SDR
+ * Prairie zero-copy VideoToolbox (IOSurface) Apple Silicon Metal 3D-LUT HDR-to-SDR
  * tone-mapping and fused scaling filter.
  *
  * Copyright (c) 2026 Silo Contributors
@@ -23,14 +23,14 @@
 #include "filters.h"
 #include "formats.h"
 #include "metal/utils.h"
-#include "silo_color.h"
-#include "silo_ff_common.h"
+#include "prairie_color.h"
+#include "prairie_ff_common.h"
 #include "video.h"
 
-#define SILO_VT_LUT_CACHE_SIZE 16
-#define SILO_VT_RING_SIZE      4
+#define PRAIRIE_VT_LUT_CACHE_SIZE 16
+#define PRAIRIE_VT_RING_SIZE      4
 
-typedef struct SiloVTRingSlot {
+typedef struct PrairieVTRingSlot {
     id<MTLCommandBuffer> cmd;
     id<MTLBuffer> params_buf;
     AVBufferRef *in_buf;
@@ -41,9 +41,9 @@ typedef struct SiloVTRingSlot {
     CVMetalTextureRef in_uv;
     CVMetalTextureRef out_y;
     CVMetalTextureRef out_uv;
-} SiloVTRingSlot;
+} PrairieVTRingSlot;
 
-typedef struct SiloMitchellParams {
+typedef struct PrairieMitchellParams {
     uint32_t in_w;
     uint32_t in_h;
     uint32_t in_cw;
@@ -60,12 +60,12 @@ typedef struct SiloMitchellParams {
     uint32_t _pad;
     uint64_t dovi_in_plane_stride;
     uint64_t dovi_h_plane_stride;
-} SiloMitchellParams;
+} PrairieMitchellParams;
 
-extern char ff_vf_silo_tonemap_vt_metallib_data[];
-extern unsigned int ff_vf_silo_tonemap_vt_metallib_len;
+extern char ff_vf_prairie_tonemap_vt_metallib_data[];
+extern unsigned int ff_vf_prairie_tonemap_vt_metallib_len;
 
-typedef struct SiloApplyParams {
+typedef struct PrairieApplyParams {
     float tex_scale[4];
     float tex_offset[4];
     uint32_t in_w;
@@ -84,22 +84,22 @@ typedef struct SiloApplyParams {
     float uv_off_y1;
     float uv_scale_off_x;
     float uv_scale_off_y;
-} SiloApplyParams;
+} PrairieApplyParams;
 
-typedef struct SiloVTLutSlot {
+typedef struct PrairieVTLutSlot {
     int valid;
     uint64_t desc_hash;
     uint64_t resolved_hash;
     uint64_t last_used;
-    SiloFrameColorDesc desc;
-    SiloColorResolved resolved;
+    PrairieFrameColorDesc desc;
+    PrairieColorResolved resolved;
     id<MTLTexture> tex;
-} SiloVTLutSlot;
+} PrairieVTLutSlot;
 
-typedef struct SiloTonemapVTContext {
+typedef struct PrairieTonemapVTContext {
     const AVClass *class;
 
-    SiloTonemapOptions opt;
+    PrairieTonemapOptions opt;
     enum AVPixelFormat out_format;
 
     enum AVPixelFormat in_sw_fmt;
@@ -108,8 +108,8 @@ typedef struct SiloTonemapVTContext {
     int out_w, out_h;
     int lut_n;
 
-    SiloColorState color_state;
-    SiloVTLutSlot lut_cache[SILO_VT_LUT_CACHE_SIZE];
+    PrairieColorState color_state;
+    PrairieVTLutSlot lut_cache[PRAIRIE_VT_LUT_CACHE_SIZE];
     int last_slot;
     uint64_t use_clock;
 
@@ -162,9 +162,9 @@ typedef struct SiloTonemapVTContext {
     /* Bounded in-flight command buffer ring (overlaps CPU prep with GPU execution,
      * paired with waitUntilScheduled so IOSurface kernel fences are registered before
      * downstream consumers access the CVPixelBufferRef). */
-    SiloVTRingSlot ring[SILO_VT_RING_SIZE];
+    PrairieVTRingSlot ring[PRAIRIE_VT_RING_SIZE];
     uint32_t ring_idx;
-} SiloTonemapVTContext;
+} PrairieTonemapVTContext;
 
 static uint64_t fnv1a_bytes(const void *data, size_t len)
 {
@@ -177,7 +177,7 @@ static uint64_t fnv1a_bytes(const void *data, size_t len)
     return h;
 }
 
-static uint64_t compute_gamut_lut_hash(const SiloColorResolved *r)
+static uint64_t compute_gamut_lut_hash(const PrairieColorResolved *r)
 {
     uint64_t h = 14695981039346656037ULL;
     h ^= fnv1a_bytes(r->src_lms_to_rgb, sizeof(r->src_lms_to_rgb));
@@ -205,21 +205,21 @@ static int sw_format_is_supported_out(enum AVPixelFormat fmt)
     return fmt == AV_PIX_FMT_NV12;
 }
 
-static int resolve_lut_size(const SiloTonemapOptions *opt)
+static int resolve_lut_size(const PrairieTonemapOptions *opt)
 {
     if (opt->lut_size > 0)
         return av_clip(opt->lut_size, 17, 65);
     switch (opt->quality) {
-    case SILO_QUALITY_FAST:  return 49;
-    case SILO_QUALITY_ULTRA: return 65;
-    case SILO_QUALITY_HIGH:
+    case PRAIRIE_QUALITY_FAST:  return 49;
+    case PRAIRIE_QUALITY_ULTRA: return 65;
+    case PRAIRIE_QUALITY_HIGH:
     default:                 return 65;
     }
 }
 
 static int build_out_cv_attachments(AVFilterContext *avctx)
 {
-    SiloTonemapVTContext *ctx = avctx->priv;
+    PrairieTonemapVTContext *ctx = avctx->priv;
     enum AVColorSpace spc = (ctx->opt.matrix >= 0) ? (enum AVColorSpace)ctx->opt.matrix : AVCOL_SPC_BT709;
     enum AVColorPrimaries pri = (ctx->opt.primaries >= 0) ? (enum AVColorPrimaries)ctx->opt.primaries : AVCOL_PRI_BT709;
     enum AVColorTransferCharacteristic trc = (ctx->opt.transfer >= 0) ? (enum AVColorTransferCharacteristic)ctx->opt.transfer : AVCOL_TRC_BT709;
@@ -287,7 +287,7 @@ static int build_metal_pso(AVFilterContext *avctx,
 
 static int init_metal(AVFilterContext *avctx)
 {
-    SiloTonemapVTContext *ctx = avctx->priv;
+    PrairieTonemapVTContext *ctx = avctx->priv;
     NSError *ns_err = nil;
     dispatch_data_t lib_data = nil;
     MTLFunctionConstantValues *fconsts = nil;
@@ -298,8 +298,8 @@ static int init_metal(AVFilterContext *avctx)
     if (ctx->metal_initialized)
         return 0;
 
-    av_assert0(sizeof(SiloColorResolved) == 5192);
-    av_assert0(sizeof(SiloMitchellParams) == 72);
+    av_assert0(sizeof(PrairieColorResolved) == 5192);
+    av_assert0(sizeof(PrairieMitchellParams) == 72);
 
     ctx->mtl_device = MTLCreateSystemDefaultDevice();
     if (!ctx->mtl_device) {
@@ -307,14 +307,14 @@ static int init_metal(AVFilterContext *avctx)
         return AVERROR_EXTERNAL;
     }
 
-    lib_data = dispatch_data_create(ff_vf_silo_tonemap_vt_metallib_data,
-                                    ff_vf_silo_tonemap_vt_metallib_len,
+    lib_data = dispatch_data_create(ff_vf_prairie_tonemap_vt_metallib_data,
+                                    ff_vf_prairie_tonemap_vt_metallib_len,
                                     nil, nil);
     ctx->mtl_library = [ctx->mtl_device newLibraryWithData:lib_data error:&ns_err];
     dispatch_release(lib_data);
     lib_data = nil;
     if (!ctx->mtl_library || ns_err) {
-        av_log(avctx, AV_LOG_ERROR, "Failed to load silo_tonemap_vt Metal library: %s\n",
+        av_log(avctx, AV_LOG_ERROR, "Failed to load prairie_tonemap_vt Metal library: %s\n",
                ns_err ? ns_err.description.UTF8String : "unknown");
         err = AVERROR_EXTERNAL;
         goto fail;
@@ -350,45 +350,45 @@ static int init_metal(AVFilterContext *avctx)
     fconsts = [MTLFunctionConstantValues new];
     [fconsts setConstantValue:&enable_dither type:MTLDataTypeBool atIndex:0];
 
-    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"silo_gamut_lut_gen_metal", nil, &ctx->pso_gamut_lut_gen)) < 0)
+    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"prairie_gamut_lut_gen_metal", nil, &ctx->pso_gamut_lut_gen)) < 0)
         goto fail;
-    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"silo_lut_gen_metal", nil, &ctx->pso_lut_gen)) < 0)
+    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"prairie_lut_gen_metal", nil, &ctx->pso_lut_gen)) < 0)
         goto fail;
-    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"silo_tonemap_apply_4x2", fconsts, &ctx->pso_apply_4x2)) < 0)
+    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"prairie_tonemap_apply_4x2", fconsts, &ctx->pso_apply_4x2)) < 0)
         goto fail;
-    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"silo_tonemap_apply_2x2", fconsts, &ctx->pso_apply_2x2)) < 0)
+    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"prairie_tonemap_apply_2x2", fconsts, &ctx->pso_apply_2x2)) < 0)
         goto fail;
-    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"silo_tonemap_apply_scale", fconsts, &ctx->pso_apply_scale)) < 0)
+    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"prairie_tonemap_apply_scale", fconsts, &ctx->pso_apply_scale)) < 0)
         goto fail;
-    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"silo_mitchell_h_y_metal", nil, &ctx->pso_mitchell_h_y)) < 0)
+    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"prairie_mitchell_h_y_metal", nil, &ctx->pso_mitchell_h_y)) < 0)
         goto fail;
-    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"silo_mitchell_h_uv_metal", nil, &ctx->pso_mitchell_h_uv)) < 0)
+    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"prairie_mitchell_h_uv_metal", nil, &ctx->pso_mitchell_h_uv)) < 0)
         goto fail;
-    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"silo_mitchell_v_tonemap_444_metal", fconsts, &ctx->pso_mitchell_v_tm)) < 0)
+    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"prairie_mitchell_v_tonemap_444_metal", fconsts, &ctx->pso_mitchell_v_tm)) < 0)
         goto fail;
-    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"silo_chroma_h_mitchell_420_metal", nil, &ctx->pso_chroma_h_420)) < 0)
+    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"prairie_chroma_h_mitchell_420_metal", nil, &ctx->pso_chroma_h_420)) < 0)
         goto fail;
-    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"silo_chroma_v_mitchell_420_metal", fconsts, &ctx->pso_chroma_v_420)) < 0)
+    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"prairie_chroma_v_mitchell_420_metal", fconsts, &ctx->pso_chroma_v_420)) < 0)
         goto fail;
-    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"silo_dovi_linearize_metal", nil, &ctx->pso_dovi_lin)) < 0)
+    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"prairie_dovi_linearize_metal", nil, &ctx->pso_dovi_lin)) < 0)
         goto fail;
-    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"silo_mitchell_h_rgb_metal", nil, &ctx->pso_mitchell_h_rgb)) < 0)
+    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"prairie_mitchell_h_rgb_metal", nil, &ctx->pso_mitchell_h_rgb)) < 0)
         goto fail;
-    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"silo_mitchell_v_tonemap_rgb_metal", fconsts, &ctx->pso_mitchell_v_tm_rgb)) < 0)
+    if ((err = build_metal_pso(avctx, ctx->mtl_device, ctx->mtl_library, @"prairie_mitchell_v_tonemap_rgb_metal", fconsts, &ctx->pso_mitchell_v_tm_rgb)) < 0)
         goto fail;
 
     [fconsts release];
     fconsts = nil;
 
-    ctx->lut_params_buf = [ctx->mtl_device newBufferWithLength:sizeof(SiloColorResolved)
+    ctx->lut_params_buf = [ctx->mtl_device newBufferWithLength:sizeof(PrairieColorResolved)
                                                        options:MTLResourceStorageModeShared];
     if (!ctx->lut_params_buf) {
         err = AVERROR(ENOMEM);
         goto fail;
     }
 
-    for (int i = 0; i < SILO_VT_RING_SIZE; i++) {
-        ctx->ring[i].params_buf = [ctx->mtl_device newBufferWithLength:sizeof(SiloColorResolved)
+    for (int i = 0; i < PRAIRIE_VT_RING_SIZE; i++) {
+        ctx->ring[i].params_buf = [ctx->mtl_device newBufferWithLength:sizeof(PrairieColorResolved)
                                                                options:MTLResourceStorageModeShared];
         if (!ctx->ring[i].params_buf) {
             err = AVERROR(ENOMEM);
@@ -425,25 +425,25 @@ fail:
     return err;
 }
 
-static av_cold int silo_tonemap_vt_init(AVFilterContext *avctx)
+static av_cold int prairie_tonemap_vt_init(AVFilterContext *avctx)
 {
-    SiloTonemapVTContext *ctx = avctx->priv;
-    int ret = silo_ff_validate_options(avctx, &ctx->opt);
+    PrairieTonemapVTContext *ctx = avctx->priv;
+    int ret = prairie_ff_validate_options(avctx, &ctx->opt);
     if (ret < 0)
         return ret;
-    silo_color_state_init(&ctx->color_state);
+    prairie_color_state_init(&ctx->color_state);
     ctx->last_slot = -1;
     ctx->lut_n = resolve_lut_size(&ctx->opt);
     return 0;
 }
 
-static int drain_ring_slot(AVFilterContext *avctx, SiloVTRingSlot *s)
+static int drain_ring_slot(AVFilterContext *avctx, PrairieVTRingSlot *s)
 {
     int ret = 0;
     if (s->cmd) {
         [s->cmd waitUntilCompleted];
         if (s->cmd.status == MTLCommandBufferStatusError) {
-            av_log(avctx, AV_LOG_ERROR, "silo_tonemap_vt Metal command buffer failed: %s\n",
+            av_log(avctx, AV_LOG_ERROR, "prairie_tonemap_vt Metal command buffer failed: %s\n",
                    s->cmd.error ? s->cmd.error.description.UTF8String : "unknown");
             ret = AVERROR_EXTERNAL;
         }
@@ -463,9 +463,9 @@ static int drain_ring_slot(AVFilterContext *avctx, SiloVTRingSlot *s)
 
 static int drain_all_ring_slots(AVFilterContext *avctx)
 {
-    SiloTonemapVTContext *ctx = avctx->priv;
+    PrairieTonemapVTContext *ctx = avctx->priv;
     int ret = 0;
-    for (int i = 0; i < SILO_VT_RING_SIZE; i++) {
+    for (int i = 0; i < PRAIRIE_VT_RING_SIZE; i++) {
         int slot_ret = drain_ring_slot(avctx, &ctx->ring[i]);
         if (slot_ret < 0 && ret == 0)
             ret = slot_ret;
@@ -473,7 +473,7 @@ static int drain_all_ring_slots(AVFilterContext *avctx)
     return ret;
 }
 
-static void release_metal_scratch_buffers(SiloTonemapVTContext *ctx)
+static void release_metal_scratch_buffers(PrairieTonemapVTContext *ctx)
 {
     ff_objc_release(&ctx->dovi_hrgb_buf);
     ff_objc_release(&ctx->dovi_rgb_buf);
@@ -491,7 +491,7 @@ static int ensure_metal_scale_buffers(AVFilterContext *avctx,
                                       uint32_t ow, uint32_t oh,
                                       int need_dovi)
 {
-    SiloTonemapVTContext *ctx = avctx->priv;
+    PrairieTonemapVTContext *ctx = avctx->priv;
 
     if (!ctx->horiz_y_buf || !ctx->horiz_uv_buf || !ctx->tm_uv_buf ||
         ctx->scratch_in_w != iw || ctx->scratch_in_h != ih ||
@@ -541,18 +541,18 @@ static int ensure_metal_scale_buffers(AVFilterContext *avctx,
     return 0;
 }
 
-static av_cold void silo_tonemap_vt_uninit(AVFilterContext *avctx)
+static av_cold void prairie_tonemap_vt_uninit(AVFilterContext *avctx)
 {
-    SiloTonemapVTContext *ctx = avctx->priv;
+    PrairieTonemapVTContext *ctx = avctx->priv;
 
     drain_all_ring_slots(avctx);
 
-    for (int i = 0; i < SILO_VT_RING_SIZE; i++)
+    for (int i = 0; i < PRAIRIE_VT_RING_SIZE; i++)
         ff_objc_release(&ctx->ring[i].params_buf);
 
     release_metal_scratch_buffers(ctx);
 
-    for (int i = 0; i < SILO_VT_LUT_CACHE_SIZE; i++) {
+    for (int i = 0; i < PRAIRIE_VT_LUT_CACHE_SIZE; i++) {
         ff_objc_release(&ctx->lut_cache[i].tex);
         ctx->lut_cache[i].valid = 0;
     }
@@ -596,9 +596,9 @@ static av_cold void silo_tonemap_vt_uninit(AVFilterContext *avctx)
     ctx->metal_initialized = 0;
 }
 
-static int silo_tonemap_vt_query_formats(AVFilterContext *avctx)
+static int prairie_tonemap_vt_query_formats(AVFilterContext *avctx)
 {
-    SiloTonemapVTContext *ctx = avctx->priv;
+    PrairieTonemapVTContext *ctx = avctx->priv;
     const enum AVPixelFormat pix_fmts[] = { AV_PIX_FMT_VIDEOTOOLBOX, AV_PIX_FMT_NONE };
     AVFilterFormats *formats;
     int ret;
@@ -629,13 +629,13 @@ static int silo_tonemap_vt_query_formats(AVFilterContext *avctx)
     return 0;
 }
 
-static int silo_tonemap_vt_config_output(AVFilterLink *outlink)
+static int prairie_tonemap_vt_config_output(AVFilterLink *outlink)
 {
     FilterLink *outl = ff_filter_link(outlink);
     AVFilterContext *avctx = outlink->src;
     AVFilterLink *inlink = avctx->inputs[0];
     FilterLink *inl = ff_filter_link(inlink);
-    SiloTonemapVTContext *ctx = avctx->priv;
+    PrairieTonemapVTContext *ctx = avctx->priv;
     AVHWFramesContext *in_frames_ctx, *out_frames_ctx;
     enum AVPixelFormat out_sw;
     int ret;
@@ -665,7 +665,7 @@ static int silo_tonemap_vt_config_output(AVFilterLink *outlink)
     ctx->in_h       = inlink->h;
     ctx->lut_n      = resolve_lut_size(&ctx->opt);
 
-    ret = silo_ff_resolve_scale_dims(inlink->w, inlink->h,
+    ret = prairie_ff_resolve_scale_dims(inlink->w, inlink->h,
                                      ctx->opt.out_w, ctx->opt.out_h,
                                      &ctx->out_w, &ctx->out_h);
     if (ret < 0) {
@@ -736,7 +736,7 @@ static int silo_tonemap_vt_config_output(AVFilterLink *outlink)
     return 0;
 }
 
-static SiloVTLutSlot *acquire_lut_slot(SiloTonemapVTContext *ctx,
+static PrairieVTLutSlot *acquire_lut_slot(PrairieTonemapVTContext *ctx,
                                        const AVFrame *in,
                                        enum AVPixelFormat in_sw_fmt,
                                        int need_3d_lut,
@@ -751,19 +751,19 @@ static SiloVTLutSlot *acquire_lut_slot(SiloTonemapVTContext *ctx,
         in->colorspace      == ctx->last_spc &&
         in->color_range     == ctx->last_rng &&
         in_sw_fmt           == ctx->last_sw_fmt) {
-        SiloVTLutSlot *slot = &ctx->lut_cache[ctx->last_slot];
+        PrairieVTLutSlot *slot = &ctx->lut_cache[ctx->last_slot];
         if (!need_3d_lut || slot->tex) {
             slot->last_used = ++ctx->use_clock;
             return slot;
         }
     }
 
-    SiloFrameColorDesc desc;
-    silo_ff_extract_frame_color_desc(in, in_sw_fmt, &ctx->opt, &desc);
+    PrairieFrameColorDesc desc;
+    prairie_ff_extract_frame_color_desc(in, in_sw_fmt, &ctx->opt, &desc);
 
     /* Fast path: identical to previous frame's descriptor */
     if (ctx->last_slot >= 0) {
-        SiloVTLutSlot *slot = &ctx->lut_cache[ctx->last_slot];
+        PrairieVTLutSlot *slot = &ctx->lut_cache[ctx->last_slot];
         if (slot->valid && (!need_3d_lut || slot->tex) &&
             memcmp(&desc, &slot->desc, sizeof(desc)) == 0) {
             slot->last_used = ++ctx->use_clock;
@@ -781,9 +781,9 @@ static SiloVTLutSlot *acquire_lut_slot(SiloTonemapVTContext *ctx,
 
     uint64_t dhash = fnv1a_bytes(&desc, sizeof(desc));
 
-    /* Check 16-slot cache by exact descriptor match (skips silo_color_resolve!) */
-    for (int i = 0; i < SILO_VT_LUT_CACHE_SIZE; i++) {
-        SiloVTLutSlot *slot = &ctx->lut_cache[i];
+    /* Check 16-slot cache by exact descriptor match (skips prairie_color_resolve!) */
+    for (int i = 0; i < PRAIRIE_VT_LUT_CACHE_SIZE; i++) {
+        PrairieVTLutSlot *slot = &ctx->lut_cache[i];
         if (slot->valid && (!need_3d_lut || slot->tex) &&
             slot->desc_hash == dhash &&
             memcmp(&desc, &slot->desc, sizeof(desc)) == 0) {
@@ -795,12 +795,12 @@ static SiloVTLutSlot *acquire_lut_slot(SiloTonemapVTContext *ctx,
     }
 
     /* Resolve full color parameters */
-    SiloColorResolved resolved;
-    silo_color_resolve(&ctx->color_state, &desc, &resolved);
+    PrairieColorResolved resolved;
+    prairie_color_resolve(&ctx->color_state, &desc, &resolved);
 
     /* Check 16-slot cache by resolved hash (catches equivalent metadata) */
-    for (int i = 0; i < SILO_VT_LUT_CACHE_SIZE; i++) {
-        SiloVTLutSlot *slot = &ctx->lut_cache[i];
+    for (int i = 0; i < PRAIRIE_VT_LUT_CACHE_SIZE; i++) {
+        PrairieVTLutSlot *slot = &ctx->lut_cache[i];
         if (slot->valid && (!need_3d_lut || slot->tex) &&
             slot->resolved_hash == resolved.hash) {
             slot->desc_hash = dhash;
@@ -815,7 +815,7 @@ static SiloVTLutSlot *acquire_lut_slot(SiloTonemapVTContext *ctx,
     /* Cache miss: choose empty or LRU slot */
     int victim = 0;
     uint64_t oldest = UINT64_MAX;
-    for (int i = 0; i < SILO_VT_LUT_CACHE_SIZE; i++) {
+    for (int i = 0; i < PRAIRIE_VT_LUT_CACHE_SIZE; i++) {
         if (!ctx->lut_cache[i].valid) {
             victim = i;
             break;
@@ -826,7 +826,7 @@ static SiloVTLutSlot *acquire_lut_slot(SiloTonemapVTContext *ctx,
         }
     }
 
-    SiloVTLutSlot *slot = &ctx->lut_cache[victim];
+    PrairieVTLutSlot *slot = &ctx->lut_cache[victim];
     if (need_3d_lut && !slot->tex) {
         MTLTextureDescriptor *td = [[MTLTextureDescriptor alloc] init];
         if (!td)
@@ -866,16 +866,16 @@ static SiloVTLutSlot *acquire_lut_slot(SiloTonemapVTContext *ctx,
 }
 
 static int prepare_metal_gamut_lut(AVFilterContext *avctx,
-                                   const SiloColorResolved *resolved,
+                                   const PrairieColorResolved *resolved,
                                    id<MTLTexture> *out_tex,
                                    int *need_gen,
                                    uint64_t *out_hash)
 {
-    SiloTonemapVTContext *ctx = avctx->priv;
+    PrairieTonemapVTContext *ctx = avctx->priv;
     *need_gen = 0;
     *out_hash = 0;
 
-    if (!resolved->need_gamut_map || resolved->gamut_mode != SILO_GAMUT_PERCEPTUAL) {
+    if (!resolved->need_gamut_map || resolved->gamut_mode != PRAIRIE_GAMUT_PERCEPTUAL) {
         *out_tex = ctx->dummy_gamut_tex;
         return 0;
     }
@@ -934,11 +934,11 @@ static CVMetalTextureRef wrap_pixbuf_plane(AVFilterContext *avctx,
     return tex;
 }
 
-static int silo_tonemap_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
+static int prairie_tonemap_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
 {
     AVFilterContext *avctx = inlink->dst;
     AVFilterLink *outlink = avctx->outputs[0];
-    SiloTonemapVTContext *ctx = avctx->priv;
+    PrairieTonemapVTContext *ctx = avctx->priv;
     AVFrame *output = NULL;
     CVMetalTextureRef in_y_cv = NULL, in_uv_cv = NULL;
     CVMetalTextureRef out_y_cv = NULL, out_uv_cv = NULL;
@@ -959,7 +959,7 @@ static int silo_tonemap_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
     if (err < 0)
         goto fail;
 
-    silo_ff_update_output_frame_props(output, &ctx->opt);
+    prairie_ff_update_output_frame_props(output, &ctx->opt);
     if (ctx->out_w != ctx->in_w || ctx->out_h != ctx->in_h) {
         output->sample_aspect_ratio = outlink->sample_aspect_ratio;
         output->crop_top = output->crop_bottom = output->crop_left = output->crop_right = 0;
@@ -994,10 +994,10 @@ static int silo_tonemap_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
         uint32_t ih = (uint32_t)in_y_tex.height;
         uint32_t ow = (uint32_t)out_y_tex.width;
         uint32_t oh = (uint32_t)out_y_tex.height;
-        int use_mitchell_scaled = ((iw != ow || ih != oh) && ctx->opt.quality != SILO_QUALITY_FAST);
+        int use_mitchell_scaled = ((iw != ow || ih != oh) && ctx->opt.quality != PRAIRIE_QUALITY_FAST);
         int need_lut_gen = 0;
 
-        SiloVTLutSlot *slot = acquire_lut_slot(ctx, input, in_sw, !use_mitchell_scaled, &need_lut_gen);
+        PrairieVTLutSlot *slot = acquire_lut_slot(ctx, input, in_sw, !use_mitchell_scaled, &need_lut_gen);
         if (!slot) {
             err = AVERROR(ENOMEM);
             goto fail;
@@ -1005,7 +1005,7 @@ static int silo_tonemap_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
 
         const float bit_scale = (in_sw == AV_PIX_FMT_P010) ? (65535.0f / 65472.0f) : 1.0f;
 
-        SiloVTRingSlot *rs = &ctx->ring[ctx->ring_idx++ & (SILO_VT_RING_SIZE - 1)];
+        PrairieVTRingSlot *rs = &ctx->ring[ctx->ring_idx++ & (PRAIRIE_VT_RING_SIZE - 1)];
         err = drain_ring_slot(avctx, rs);
         if (err < 0)
             goto fail;
@@ -1015,9 +1015,9 @@ static int silo_tonemap_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
             if (err < 0)
                 goto fail;
 
-            memcpy(rs->params_buf.contents, &slot->resolved, sizeof(SiloColorResolved));
+            memcpy(rs->params_buf.contents, &slot->resolved, sizeof(PrairieColorResolved));
 
-            SiloMitchellParams mp;
+            PrairieMitchellParams mp;
             memset(&mp, 0, sizeof(mp));
             mp.in_w   = iw;
             mp.in_h   = ih;
@@ -1160,7 +1160,7 @@ static int silo_tonemap_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
             }
         } else {
             /* Prepare fused LUT coordinate scale/offset (folds P010 65535/65472 normalization!) */
-            SiloApplyParams p;
+            PrairieApplyParams p;
             const float shrink = (float)(ctx->lut_n - 1) / (float)ctx->lut_n;
             const float half_t = 0.5f / (float)ctx->lut_n;
             for (int c = 0; c < 3; c++) {
@@ -1217,7 +1217,7 @@ static int silo_tonemap_vt_filter_frame(AVFilterLink *inlink, AVFrame *input)
                     err = prepare_metal_gamut_lut(avctx, &slot->resolved, &gamut_tex, &need_gamut_gen, &gamut_hash);
                     if (err < 0)
                         goto fail;
-                    memcpy(ctx->lut_params_buf.contents, &slot->resolved, sizeof(SiloColorResolved));
+                    memcpy(ctx->lut_params_buf.contents, &slot->resolved, sizeof(PrairieColorResolved));
                     if (need_gamut_gen) {
                         id<MTLComputeCommandEncoder> genc = [cmd computeCommandEncoder];
                         [genc setComputePipelineState:ctx->pso_gamut_lut_gen];
@@ -1310,40 +1310,40 @@ fail:
     return err;
 }
 
-static const AVOption silo_tonemap_vt_options[] = {
-    SILO_TONEMAP_COMMON_OPTIONS(SiloTonemapVTContext, opt),
-    { "format", "Output pixel format (nv12)", offsetof(SiloTonemapVTContext, out_format), AV_OPT_TYPE_PIXEL_FMT, { .i64 = AV_PIX_FMT_NV12 }, AV_PIX_FMT_NONE, INT_MAX, SILO_TONEMAP_OPT_FLAGS },
+static const AVOption prairie_tonemap_vt_options[] = {
+    PRAIRIE_TONEMAP_COMMON_OPTIONS(PrairieTonemapVTContext, opt),
+    { "format", "Output pixel format (nv12)", offsetof(PrairieTonemapVTContext, out_format), AV_OPT_TYPE_PIXEL_FMT, { .i64 = AV_PIX_FMT_NV12 }, AV_PIX_FMT_NONE, INT_MAX, PRAIRIE_TONEMAP_OPT_FLAGS },
     { NULL }
 };
 
-AVFILTER_DEFINE_CLASS(silo_tonemap_vt);
+AVFILTER_DEFINE_CLASS(prairie_tonemap_vt);
 
-static const AVFilterPad silo_tonemap_vt_inputs[] = {
+static const AVFilterPad prairie_tonemap_vt_inputs[] = {
     {
         .name         = "default",
         .type         = AVMEDIA_TYPE_VIDEO,
-        .filter_frame = silo_tonemap_vt_filter_frame,
+        .filter_frame = prairie_tonemap_vt_filter_frame,
     },
 };
 
-static const AVFilterPad silo_tonemap_vt_outputs[] = {
+static const AVFilterPad prairie_tonemap_vt_outputs[] = {
     {
         .name         = "default",
         .type         = AVMEDIA_TYPE_VIDEO,
-        .config_props = silo_tonemap_vt_config_output,
+        .config_props = prairie_tonemap_vt_config_output,
     },
 };
 
-const FFFilter ff_vf_silo_tonemap_vt = {
-    .p.name         = "silo_tonemap_vt",
-    .p.description  = NULL_IF_CONFIG_SMALL("Silo zero-copy Metal 3D-LUT HDR-to-SDR tone mapping and fused scaling for VideoToolbox."),
-    .priv_size      = sizeof(SiloTonemapVTContext),
-    .p.priv_class   = &silo_tonemap_vt_class,
-    .init           = silo_tonemap_vt_init,
-    .uninit         = silo_tonemap_vt_uninit,
-    FILTER_INPUTS(silo_tonemap_vt_inputs),
-    FILTER_OUTPUTS(silo_tonemap_vt_outputs),
-    FILTER_QUERY_FUNC(silo_tonemap_vt_query_formats),
+const FFFilter ff_vf_prairie_tonemap_vt = {
+    .p.name         = "prairie_tonemap_vt",
+    .p.description  = NULL_IF_CONFIG_SMALL("Prairie zero-copy Metal 3D-LUT HDR-to-SDR tone mapping and fused scaling for VideoToolbox."),
+    .priv_size      = sizeof(PrairieTonemapVTContext),
+    .p.priv_class   = &prairie_tonemap_vt_class,
+    .init           = prairie_tonemap_vt_init,
+    .uninit         = prairie_tonemap_vt_uninit,
+    FILTER_INPUTS(prairie_tonemap_vt_inputs),
+    FILTER_OUTPUTS(prairie_tonemap_vt_outputs),
+    FILTER_QUERY_FUNC(prairie_tonemap_vt_query_formats),
     .flags_internal = FF_FILTER_FLAG_HWFRAME_AWARE,
     .p.flags        = AVFILTER_FLAG_HWDEVICE,
 };

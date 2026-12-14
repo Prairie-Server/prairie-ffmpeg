@@ -1,6 +1,6 @@
 # License
 
-silo-ffmpeg follows the licensing of FFmpeg and
+prairie-ffmpeg follows the licensing of FFmpeg and
 [jellyfin-ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg).
 
 ## Source files
@@ -14,12 +14,12 @@ the same license FFmpeg and the jellyfin-ffmpeg patches use. Read the file
 Some of these files are adapted from other LGPL v2.1+ projects and keep their
 notices:
 
-- The HDR color, tone-mapping, and gamut-mapping code (`silo_color.c`,
-  `silo_color.h`, `vf_silo_tonemap.c`, `cuda/silo_tonemap.cu`,
-  `metal/vf_silo_tonemap_vt.metal`, `opencl/silo_tonemap.cl`) is adapted from
+- The HDR color, tone-mapping, and gamut-mapping code (`prairie_color.c`,
+  `prairie_color.h`, `vf_prairie_tonemap.c`, `cuda/prairie_tonemap.cu`,
+  `metal/vf_prairie_tonemap_vt.metal`, `opencl/prairie_tonemap.cl`) is adapted from
   [libplacebo](https://code.videolan.org/videolan/libplacebo).
-- The libass and libavformat subtitle loading (`silo_sub_lavf.h`,
-  `vf_silo_subtitles_cuda.c`, `vf_silo_subtitles_vt.m`) is adapted from
+- The libass and libavformat subtitle loading (`prairie_sub_lavf.h`,
+  `vf_prairie_subtitles_cuda.c`, `vf_prairie_subtitles_vt.m`) is adapted from
   FFmpeg's `libavfilter/vf_subtitles.c`.
 
 [NOTICE](NOTICE) lists these sources and their copyright holders.
@@ -33,4 +33,4 @@ version 3 or later (GPL v3+). Read the file `COPYING.GPLv3` for details.
 
 Each release tarball carries these license texts, the notices of the bundled
 third-party components, and a `SOURCE` file that names the exact commits it was
-built from, under `share/licenses/silo-ffmpeg/`.
+built from, under `share/licenses/prairie-ffmpeg/`.

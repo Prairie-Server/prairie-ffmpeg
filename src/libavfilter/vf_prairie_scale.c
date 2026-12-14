@@ -1,5 +1,5 @@
 /*
- * Silo high-speed CPU SIMD SDR scaling & 10-bit->8-bit dither filter
+ * Prairie high-speed CPU SIMD SDR scaling & 10-bit->8-bit dither filter
  * (AVX-512 / AVX2 / ARM64 NEON / scalar).
  *
  * Architecture:
@@ -40,28 +40,28 @@
 #include "formats.h"
 #include "video.h"
 
-#include "silo_scale_common.h"
+#include "prairie_scale_common.h"
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
-#define SILO_SCALE_HAVE_X86 1
-#define SILO_SCALE_AVX512 __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl")))
-#define SILO_SCALE_AVX2   __attribute__((target("avx2")))
+#define PRAIRIE_SCALE_HAVE_X86 1
+#define PRAIRIE_SCALE_AVX512 __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl")))
+#define PRAIRIE_SCALE_AVX2   __attribute__((target("avx2")))
 #endif
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
-#define SILO_SCALE_HAVE_NEON 1
+#define PRAIRIE_SCALE_HAVE_NEON 1
 #endif
 
-enum SiloScaleSimd {
-    SILO_SCALE_SIMD_SCALAR = 0,
-    SILO_SCALE_SIMD_AVX2,
-    SILO_SCALE_SIMD_AVX512,
-    SILO_SCALE_SIMD_NEON,
+enum PrairieScaleSimd {
+    PRAIRIE_SCALE_SIMD_SCALAR = 0,
+    PRAIRIE_SCALE_SIMD_AVX2,
+    PRAIRIE_SCALE_SIMD_AVX512,
+    PRAIRIE_SCALE_SIMD_NEON,
 };
 
-typedef struct SiloScalePlan1D {
+typedef struct PrairieScalePlan1D {
     int in_len;
     int out_len;
     int max_taps;   /* padded multiple of 8 (>= 8) */
@@ -71,9 +71,9 @@ typedef struct SiloScalePlan1D {
     int *count;     /* [out_len] */
     int16_t *w_q14; /* [out_len * max_taps], exact sum == 16384 per output pixel */
     int *indices;   /* [out_len * max_taps] clamped to [0..in_len-1] */
-} SiloScalePlan1D;
+} PrairieScalePlan1D;
 
-typedef struct SiloScaleContext {
+typedef struct PrairieScaleContext {
     const AVClass *class;
 
     int opt_w;
@@ -84,7 +84,7 @@ typedef struct SiloScaleContext {
     int passthrough;   /* 1=zero-copy pass when 1:1 same format */
     int simd_override; /* -1=auto, 0=scalar, 1=avx2, 2=avx512, 3=neon */
 
-    enum SiloScaleSimd simd;
+    enum PrairieScaleSimd simd;
     enum AVPixelFormat in_fmt;
     enum AVPixelFormat out_fmt;
     enum AVPixelFormat req_out_fmt;
@@ -100,10 +100,10 @@ typedef struct SiloScaleContext {
     int out_semi;
     int effective_dither;
 
-    SiloScalePlan1D *plan_hy;
-    SiloScalePlan1D *plan_vy;
-    SiloScalePlan1D *plan_hc;
-    SiloScalePlan1D *plan_vc;
+    PrairieScalePlan1D *plan_hy;
+    PrairieScalePlan1D *plan_vy;
+    PrairieScalePlan1D *plan_hc;
+    PrairieScalePlan1D *plan_vc;
     int cur_src_w, cur_src_h;
     int cur_src_cw, cur_src_ch;
     int cur_crop_x_odd, cur_crop_y_odd;
@@ -121,7 +121,7 @@ typedef struct SiloScaleContext {
     size_t row_ptrs_per_thread;
     const int16_t **row_ptrs_buf;
     int *job_rets;
-} SiloScaleContext;
+} PrairieScaleContext;
 
 /*
  * 4x4 ordered Bayer threshold table scaled to Q18 [8192 .. 253952], mean = 131072 (0.5 LSB).
@@ -151,11 +151,11 @@ static int next_pow2(int v)
     return p;
 }
 
-static void plan1d_free(SiloScalePlan1D **pp)
+static void plan1d_free(PrairieScalePlan1D **pp)
 {
     if (!pp || !*pp)
         return;
-    SiloScalePlan1D *p = *pp;
+    PrairieScalePlan1D *p = *pp;
     av_freep(&p->start);
     av_freep(&p->count);
     av_freep(&p->w_q14);
@@ -163,10 +163,10 @@ static void plan1d_free(SiloScalePlan1D **pp)
     av_freep(pp);
 }
 
-static SiloScalePlan1D *plan1d_create(int in_len, int out_len, double scale,
-                                      enum SiloScaleAlgo algo, double shift)
+static PrairieScalePlan1D *plan1d_create(int in_len, int out_len, double scale,
+                                      enum PrairieScaleAlgo algo, double shift)
 {
-    SiloScalePlan1D *p = av_mallocz(sizeof(*p));
+    PrairieScalePlan1D *p = av_mallocz(sizeof(*p));
     if (!p)
         return NULL;
 
@@ -175,7 +175,7 @@ static SiloScalePlan1D *plan1d_create(int in_len, int out_len, double scale,
 
     const double fs     = fmax(scale, 1.0);
     const double inv_fs = 1.0 / fs;
-    const double rad    = (double)silo_scale_kernel_radius(algo) * fs;
+    const double rad    = (double)prairie_scale_kernel_radius(algo) * fs;
 
     int raw_max = 1;
     for (int o = 0; o < out_len; o++) {
@@ -227,7 +227,7 @@ static SiloScalePlan1D *plan1d_create(int in_len, int out_len, double scale,
 
         double wsum = 0.0;
         for (int k = 0; k < cnt; k++) {
-            double w = silo_scale_kernel_weight(algo, (c - (double)(x0 + k)) * inv_fs);
+            double w = prairie_scale_kernel_weight(algo, (c - (double)(x0 + k)) * inv_fs);
             wtmp[k] = w;
             wsum += w;
             idx[k] = av_clip(x0 + k, 0, in_len - 1);
@@ -306,8 +306,8 @@ static inline void deinterleave_p010_uv_to_s16_scalar(const uint16_t *restrict s
     }
 }
 
-#if defined(SILO_SCALE_HAVE_X86)
-static SILO_SCALE_AVX512 void unpack_u8_to_s16_avx512(const uint8_t *restrict src,
+#if defined(PRAIRIE_SCALE_HAVE_X86)
+static PRAIRIE_SCALE_AVX512 void unpack_u8_to_s16_avx512(const uint8_t *restrict src,
                                                       int16_t *restrict dst, int len)
 {
     int x = 0;
@@ -319,7 +319,7 @@ static SILO_SCALE_AVX512 void unpack_u8_to_s16_avx512(const uint8_t *restrict sr
         dst[x] = (int16_t)src[x];
 }
 
-static SILO_SCALE_AVX512 void unpack_p010_to_s16_avx512(const uint16_t *restrict src,
+static PRAIRIE_SCALE_AVX512 void unpack_p010_to_s16_avx512(const uint16_t *restrict src,
                                                         int16_t *restrict dst, int len)
 {
     int x = 0;
@@ -331,7 +331,7 @@ static SILO_SCALE_AVX512 void unpack_p010_to_s16_avx512(const uint16_t *restrict
         dst[x] = (int16_t)(src[x] >> 6);
 }
 
-static SILO_SCALE_AVX512 void deinterleave_nv12_to_s16_avx512(const uint8_t *restrict src_uv,
+static PRAIRIE_SCALE_AVX512 void deinterleave_nv12_to_s16_avx512(const uint8_t *restrict src_uv,
                                                               int16_t *restrict dst_u,
                                                               int16_t *restrict dst_v, int cw)
 {
@@ -348,7 +348,7 @@ static SILO_SCALE_AVX512 void deinterleave_nv12_to_s16_avx512(const uint8_t *res
     }
 }
 
-static SILO_SCALE_AVX2 void unpack_u8_to_s16_avx2(const uint8_t *restrict src,
+static PRAIRIE_SCALE_AVX2 void unpack_u8_to_s16_avx2(const uint8_t *restrict src,
                                                   int16_t *restrict dst, int len)
 {
     int x = 0;
@@ -360,7 +360,7 @@ static SILO_SCALE_AVX2 void unpack_u8_to_s16_avx2(const uint8_t *restrict src,
         dst[x] = (int16_t)src[x];
 }
 
-static SILO_SCALE_AVX2 void deinterleave_nv12_to_s16_avx2(const uint8_t *restrict src_uv,
+static PRAIRIE_SCALE_AVX2 void deinterleave_nv12_to_s16_avx2(const uint8_t *restrict src_uv,
                                                           int16_t *restrict dst_u,
                                                           int16_t *restrict dst_v, int cw)
 {
@@ -384,7 +384,7 @@ static SILO_SCALE_AVX2 void deinterleave_nv12_to_s16_avx2(const uint8_t *restric
  *   10-bit input: h_shift = 12, h_round = 2048  (output = sample10 * 4 = (sample10/4) * 16)
  * ========================================================================== */
 
-static inline void scale_h_edge_scalar(const SiloScalePlan1D *restrict p,
+static inline void scale_h_edge_scalar(const PrairieScalePlan1D *restrict p,
                                        const int16_t *restrict src,
                                        int16_t *restrict dst,
                                        int o_start, int o_end,
@@ -402,8 +402,8 @@ static inline void scale_h_edge_scalar(const SiloScalePlan1D *restrict p,
     }
 }
 
-#if defined(SILO_SCALE_HAVE_X86)
-static SILO_SCALE_AVX512 void scale_h_row_avx512(const SiloScalePlan1D *restrict p,
+#if defined(PRAIRIE_SCALE_HAVE_X86)
+static PRAIRIE_SCALE_AVX512 void scale_h_row_avx512(const PrairieScalePlan1D *restrict p,
                                                  const int16_t *restrict src,
                                                  int16_t *restrict dst,
                                                  int h_shift, int h_round)
@@ -478,7 +478,7 @@ static SILO_SCALE_AVX512 void scale_h_row_avx512(const SiloScalePlan1D *restrict
     scale_h_edge_scalar(p, src, dst, p->safe_end, p->out_len, h_shift, h_round);
 }
 
-static SILO_SCALE_AVX2 void scale_h_row_avx2(const SiloScalePlan1D *restrict p,
+static PRAIRIE_SCALE_AVX2 void scale_h_row_avx2(const PrairieScalePlan1D *restrict p,
                                              const int16_t *restrict src,
                                              int16_t *restrict dst,
                                              int h_shift, int h_round)
@@ -546,8 +546,8 @@ static SILO_SCALE_AVX2 void scale_h_row_avx2(const SiloScalePlan1D *restrict p,
 }
 #endif
 
-#if defined(SILO_SCALE_HAVE_NEON)
-static void scale_h_row_neon(const SiloScalePlan1D *restrict p,
+#if defined(PRAIRIE_SCALE_HAVE_NEON)
+static void scale_h_row_neon(const PrairieScalePlan1D *restrict p,
                              const int16_t *restrict src,
                              int16_t *restrict dst,
                              int h_shift, int h_round)
@@ -596,23 +596,23 @@ static void scale_h_row_neon(const SiloScalePlan1D *restrict p,
 }
 #endif
 
-static inline void scale_h_dispatch(enum SiloScaleSimd simd,
-                                    const SiloScalePlan1D *restrict p,
+static inline void scale_h_dispatch(enum PrairieScaleSimd simd,
+                                    const PrairieScalePlan1D *restrict p,
                                     const int16_t *restrict src,
                                     int16_t *restrict dst,
                                     int h_shift, int h_round)
 {
-#if defined(SILO_SCALE_HAVE_X86)
-    if (simd == SILO_SCALE_SIMD_AVX512) {
+#if defined(PRAIRIE_SCALE_HAVE_X86)
+    if (simd == PRAIRIE_SCALE_SIMD_AVX512) {
         scale_h_row_avx512(p, src, dst, h_shift, h_round);
         return;
     }
-    if (simd == SILO_SCALE_SIMD_AVX2) {
+    if (simd == PRAIRIE_SCALE_SIMD_AVX2) {
         scale_h_row_avx2(p, src, dst, h_shift, h_round);
         return;
     }
-#elif defined(SILO_SCALE_HAVE_NEON)
-    if (simd == SILO_SCALE_SIMD_NEON) {
+#elif defined(PRAIRIE_SCALE_HAVE_NEON)
+    if (simd == PRAIRIE_SCALE_SIMD_NEON) {
         scale_h_row_neon(p, src, dst, h_shift, h_round);
         return;
     }
@@ -639,8 +639,8 @@ static inline void scale_v_row_scalar(const int16_t *const *restrict rows,
     }
 }
 
-#if defined(SILO_SCALE_HAVE_X86)
-static SILO_SCALE_AVX512 void scale_v_row_avx512(const int16_t *const *restrict rows,
+#if defined(PRAIRIE_SCALE_HAVE_X86)
+static PRAIRIE_SCALE_AVX512 void scale_v_row_avx512(const int16_t *const *restrict rows,
                                                  const int16_t *restrict w, int cnt,
                                                  int width, int oy, int do_dither,
                                                  uint8_t *restrict dst)
@@ -696,7 +696,7 @@ static SILO_SCALE_AVX512 void scale_v_row_avx512(const int16_t *const *restrict 
         scale_v_row_scalar(rows, w, cnt, width, oy, do_dither, dst, ox);
 }
 
-static SILO_SCALE_AVX2 void scale_v_row_avx2(const int16_t *const *restrict rows,
+static PRAIRIE_SCALE_AVX2 void scale_v_row_avx2(const int16_t *const *restrict rows,
                                              const int16_t *restrict w, int cnt,
                                              int width, int oy, int do_dither,
                                              uint8_t *restrict dst)
@@ -745,7 +745,7 @@ static SILO_SCALE_AVX2 void scale_v_row_avx2(const int16_t *const *restrict rows
 }
 #endif
 
-#if defined(SILO_SCALE_HAVE_NEON)
+#if defined(PRAIRIE_SCALE_HAVE_NEON)
 static void scale_v_row_neon(const int16_t *const *restrict rows,
                              const int16_t *restrict w, int cnt,
                              int width, int oy, int do_dither,
@@ -774,23 +774,23 @@ static void scale_v_row_neon(const int16_t *const *restrict rows,
 }
 #endif
 
-static inline void scale_v_dispatch(enum SiloScaleSimd simd,
+static inline void scale_v_dispatch(enum PrairieScaleSimd simd,
                                     const int16_t *const *restrict rows,
                                     const int16_t *restrict w, int cnt,
                                     int width, int oy, int do_dither,
                                     uint8_t *restrict dst)
 {
-#if defined(SILO_SCALE_HAVE_X86)
-    if (simd == SILO_SCALE_SIMD_AVX512) {
+#if defined(PRAIRIE_SCALE_HAVE_X86)
+    if (simd == PRAIRIE_SCALE_SIMD_AVX512) {
         scale_v_row_avx512(rows, w, cnt, width, oy, do_dither, dst);
         return;
     }
-    if (simd == SILO_SCALE_SIMD_AVX2) {
+    if (simd == PRAIRIE_SCALE_SIMD_AVX2) {
         scale_v_row_avx2(rows, w, cnt, width, oy, do_dither, dst);
         return;
     }
-#elif defined(SILO_SCALE_HAVE_NEON)
-    if (simd == SILO_SCALE_SIMD_NEON) {
+#elif defined(PRAIRIE_SCALE_HAVE_NEON)
+    if (simd == PRAIRIE_SCALE_SIMD_NEON) {
         scale_v_row_neon(rows, w, cnt, width, oy, do_dither, dst);
         return;
     }
@@ -834,8 +834,8 @@ static inline void conv_row_10_to_8_scalar(const uint16_t *restrict src,
     }
 }
 
-#if defined(SILO_SCALE_HAVE_X86)
-static SILO_SCALE_AVX512 void conv_row_10_to_8_avx512(const uint16_t *restrict src,
+#if defined(PRAIRIE_SCALE_HAVE_X86)
+static PRAIRIE_SCALE_AVX512 void conv_row_10_to_8_avx512(const uint16_t *restrict src,
                                                       uint8_t *restrict dst,
                                                       int len, int is_p010,
                                                       int oy, int do_dither)
@@ -865,20 +865,20 @@ static SILO_SCALE_AVX512 void conv_row_10_to_8_avx512(const uint16_t *restrict s
 }
 #endif
 
-typedef struct SiloScaleTask {
-    SiloScaleContext *s;
+typedef struct PrairieScaleTask {
+    PrairieScaleContext *s;
     const AVFrame *in;
     AVFrame *out;
     int crop_x, crop_y;
     int src_w, src_h;
     int crop_cx, crop_cy;
     int src_cw, src_ch;
-} SiloScaleTask;
+} PrairieScaleTask;
 
 static int scale_1to1_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_jobs)
 {
-    const SiloScaleTask *t = (const SiloScaleTask *)arg;
-    SiloScaleContext *s    = t->s;
+    const PrairieScaleTask *t = (const PrairieScaleTask *)arg;
+    PrairieScaleContext *s    = t->s;
     const AVFrame *in      = t->in;
     AVFrame *out           = t->out;
 
@@ -895,8 +895,8 @@ static int scale_1to1_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_j
             uint8_t *dst_y = out->data[0] + (ptrdiff_t)y * (ptrdiff_t)out->linesize[0];
             if (s->in_10bit) {
                 const uint16_t *src_y = (const uint16_t *)(in->data[0] + (ptrdiff_t)y * (ptrdiff_t)in->linesize[0]);
-#if defined(SILO_SCALE_HAVE_X86)
-                if (s->simd == SILO_SCALE_SIMD_AVX512)
+#if defined(PRAIRIE_SCALE_HAVE_X86)
+                if (s->simd == PRAIRIE_SCALE_SIMD_AVX512)
                     conv_row_10_to_8_avx512(src_y, dst_y, s->out_w, s->in_p010, y, s->effective_dither);
                 else
 #endif
@@ -960,8 +960,8 @@ static int scale_1to1_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_j
                 if (!s->out_semi) {
                     uint8_t *du = out->data[1] + (ptrdiff_t)cy * (ptrdiff_t)out->linesize[1];
                     uint8_t *dv = out->data[2] + (ptrdiff_t)cy * (ptrdiff_t)out->linesize[2];
-#if defined(SILO_SCALE_HAVE_X86)
-                    if (s->simd == SILO_SCALE_SIMD_AVX512) {
+#if defined(PRAIRIE_SCALE_HAVE_X86)
+                    if (s->simd == PRAIRIE_SCALE_SIMD_AVX512) {
                         conv_row_10_to_8_avx512(su, du, s->out_cw, 0, cy, s->effective_dither);
                         conv_row_10_to_8_avx512(sv, dv, s->out_cw, 0, cy, s->effective_dither);
                     } else
@@ -988,17 +988,17 @@ static int scale_1to1_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_j
  * L1-Resident Sliding-Ring Separable Scaled Worker (Luma + Chroma in 1 pass!)
  * ========================================================================== */
 
-static inline void unpack_luma_row(const SiloScaleContext *s, const AVFrame *in,
+static inline void unpack_luma_row(const PrairieScaleContext *s, const AVFrame *in,
                                    int src_y, int crop_x, int src_w, int16_t *restrict dst_s16)
 {
     if (!s->in_10bit) {
         const uint8_t *src = in->data[0] + (ptrdiff_t)src_y * (ptrdiff_t)in->linesize[0] + crop_x;
-#if defined(SILO_SCALE_HAVE_X86)
-        if (s->simd == SILO_SCALE_SIMD_AVX512) {
+#if defined(PRAIRIE_SCALE_HAVE_X86)
+        if (s->simd == PRAIRIE_SCALE_SIMD_AVX512) {
             unpack_u8_to_s16_avx512(src, dst_s16, src_w);
             return;
         }
-        if (s->simd == SILO_SCALE_SIMD_AVX2) {
+        if (s->simd == PRAIRIE_SCALE_SIMD_AVX2) {
             unpack_u8_to_s16_avx2(src, dst_s16, src_w);
             return;
         }
@@ -1006,8 +1006,8 @@ static inline void unpack_luma_row(const SiloScaleContext *s, const AVFrame *in,
         unpack_u8_to_s16_scalar(src, dst_s16, src_w);
     } else if (s->in_p010) {
         const uint16_t *src = (const uint16_t *)(in->data[0] + (ptrdiff_t)src_y * (ptrdiff_t)in->linesize[0]) + crop_x;
-#if defined(SILO_SCALE_HAVE_X86)
-        if (s->simd == SILO_SCALE_SIMD_AVX512) {
+#if defined(PRAIRIE_SCALE_HAVE_X86)
+        if (s->simd == PRAIRIE_SCALE_SIMD_AVX512) {
             unpack_p010_to_s16_avx512(src, dst_s16, src_w);
             return;
         }
@@ -1016,19 +1016,19 @@ static inline void unpack_luma_row(const SiloScaleContext *s, const AVFrame *in,
     }
 }
 
-static inline void unpack_chroma_row(const SiloScaleContext *s, const AVFrame *in,
+static inline void unpack_chroma_row(const PrairieScaleContext *s, const AVFrame *in,
                                      int src_cy, int crop_cx, int src_cw,
                                      int16_t *restrict dst_u, int16_t *restrict dst_v)
 {
     if (!s->in_10bit) {
         if (s->in_semi) {
             const uint8_t *suv = in->data[1] + (ptrdiff_t)src_cy * (ptrdiff_t)in->linesize[1] + (ptrdiff_t)crop_cx * 2;
-#if defined(SILO_SCALE_HAVE_X86)
-            if (s->simd == SILO_SCALE_SIMD_AVX512) {
+#if defined(PRAIRIE_SCALE_HAVE_X86)
+            if (s->simd == PRAIRIE_SCALE_SIMD_AVX512) {
                 deinterleave_nv12_to_s16_avx512(suv, dst_u, dst_v, src_cw);
                 return;
             }
-            if (s->simd == SILO_SCALE_SIMD_AVX2) {
+            if (s->simd == PRAIRIE_SCALE_SIMD_AVX2) {
                 deinterleave_nv12_to_s16_avx2(suv, dst_u, dst_v, src_cw);
                 return;
             }
@@ -1037,13 +1037,13 @@ static inline void unpack_chroma_row(const SiloScaleContext *s, const AVFrame *i
         } else {
             const uint8_t *su = in->data[1] + (ptrdiff_t)src_cy * (ptrdiff_t)in->linesize[1] + crop_cx;
             const uint8_t *sv = in->data[2] + (ptrdiff_t)src_cy * (ptrdiff_t)in->linesize[2] + crop_cx;
-#if defined(SILO_SCALE_HAVE_X86)
-            if (s->simd == SILO_SCALE_SIMD_AVX512) {
+#if defined(PRAIRIE_SCALE_HAVE_X86)
+            if (s->simd == PRAIRIE_SCALE_SIMD_AVX512) {
                 unpack_u8_to_s16_avx512(su, dst_u, src_cw);
                 unpack_u8_to_s16_avx512(sv, dst_v, src_cw);
                 return;
             }
-            if (s->simd == SILO_SCALE_SIMD_AVX2) {
+            if (s->simd == PRAIRIE_SCALE_SIMD_AVX2) {
                 unpack_u8_to_s16_avx2(su, dst_u, src_cw);
                 unpack_u8_to_s16_avx2(sv, dst_v, src_cw);
                 return;
@@ -1060,8 +1060,8 @@ static inline void unpack_chroma_row(const SiloScaleContext *s, const AVFrame *i
 
 static int scale_ring_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_jobs)
 {
-    const SiloScaleTask *t = (const SiloScaleTask *)arg;
-    SiloScaleContext *s    = t->s;
+    const PrairieScaleTask *t = (const PrairieScaleTask *)arg;
+    PrairieScaleContext *s    = t->s;
     const AVFrame *in      = t->in;
     AVFrame *out           = t->out;
 
@@ -1088,8 +1088,8 @@ static int scale_ring_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_j
 
     /* ---- 1. Luma plane (sliding ring buffer) ---- */
     if (oy_start < oy_end) {
-        const SiloScalePlan1D *hy = s->plan_hy;
-        const SiloScalePlan1D *vy = s->plan_vy;
+        const PrairieScalePlan1D *hy = s->plan_hy;
+        const PrairieScalePlan1D *vy = s->plan_vy;
         const int16_t **rptr = rptr_base;
 
         int cached_max = -1;
@@ -1125,8 +1125,8 @@ static int scale_ring_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_j
 
     /* ---- 2. Chroma planes (sliding ring buffer) ---- */
     if (cy_start < cy_end) {
-        const SiloScalePlan1D *hc = s->plan_hc;
-        const SiloScalePlan1D *vc = s->plan_vc;
+        const PrairieScalePlan1D *hc = s->plan_hc;
+        const PrairieScalePlan1D *vc = s->plan_vc;
         const int16_t **up = rptr_base;
         const int16_t **vp = up + vc->max_taps;
 
@@ -1200,7 +1200,7 @@ static const enum AVPixelFormat k_out_pix_fmts[] = {
 
 static av_cold int init(AVFilterContext *ctx)
 {
-    SiloScaleContext *s = ctx->priv;
+    PrairieScaleContext *s = ctx->priv;
 
     if (!s->format_str || !strcmp(s->format_str, "same") || !strcmp(s->format_str, "auto")) {
         s->req_out_fmt = AV_PIX_FMT_NONE;
@@ -1208,36 +1208,36 @@ static av_cold int init(AVFilterContext *ctx)
         s->req_out_fmt = av_get_pix_fmt(s->format_str);
         if (s->req_out_fmt != AV_PIX_FMT_YUV420P && s->req_out_fmt != AV_PIX_FMT_NV12) {
             av_log(ctx, AV_LOG_ERROR,
-                   "silo_scale: unsupported output format '%s' (supported: same, yuv420p, nv12)\n",
+                   "prairie_scale: unsupported output format '%s' (supported: same, yuv420p, nv12)\n",
                    s->format_str);
             return AVERROR(EINVAL);
         }
     }
 
-    s->simd = SILO_SCALE_SIMD_SCALAR;
-#if defined(SILO_SCALE_HAVE_X86)
+    s->simd = PRAIRIE_SCALE_SIMD_SCALAR;
+#if defined(PRAIRIE_SCALE_HAVE_X86)
     {
         int flags = av_get_cpu_flags();
         if (flags & AV_CPU_FLAG_AVX512)
-            s->simd = SILO_SCALE_SIMD_AVX512;
+            s->simd = PRAIRIE_SCALE_SIMD_AVX512;
         else if (flags & AV_CPU_FLAG_AVX2)
-            s->simd = SILO_SCALE_SIMD_AVX2;
+            s->simd = PRAIRIE_SCALE_SIMD_AVX2;
     }
-#elif defined(SILO_SCALE_HAVE_NEON)
-    s->simd = SILO_SCALE_SIMD_NEON;
+#elif defined(PRAIRIE_SCALE_HAVE_NEON)
+    s->simd = PRAIRIE_SCALE_SIMD_NEON;
 #endif
 
     if (s->simd_override >= 0) {
-        if (s->simd_override == SILO_SCALE_SIMD_SCALAR)
-            s->simd = SILO_SCALE_SIMD_SCALAR;
-#if defined(SILO_SCALE_HAVE_X86)
-        else if (s->simd_override == SILO_SCALE_SIMD_AVX2 && (av_get_cpu_flags() & AV_CPU_FLAG_AVX2))
-            s->simd = SILO_SCALE_SIMD_AVX2;
-        else if (s->simd_override == SILO_SCALE_SIMD_AVX512 && (av_get_cpu_flags() & AV_CPU_FLAG_AVX512))
-            s->simd = SILO_SCALE_SIMD_AVX512;
-#elif defined(SILO_SCALE_HAVE_NEON)
-        else if (s->simd_override == SILO_SCALE_SIMD_NEON)
-            s->simd = SILO_SCALE_SIMD_NEON;
+        if (s->simd_override == PRAIRIE_SCALE_SIMD_SCALAR)
+            s->simd = PRAIRIE_SCALE_SIMD_SCALAR;
+#if defined(PRAIRIE_SCALE_HAVE_X86)
+        else if (s->simd_override == PRAIRIE_SCALE_SIMD_AVX2 && (av_get_cpu_flags() & AV_CPU_FLAG_AVX2))
+            s->simd = PRAIRIE_SCALE_SIMD_AVX2;
+        else if (s->simd_override == PRAIRIE_SCALE_SIMD_AVX512 && (av_get_cpu_flags() & AV_CPU_FLAG_AVX512))
+            s->simd = PRAIRIE_SCALE_SIMD_AVX512;
+#elif defined(PRAIRIE_SCALE_HAVE_NEON)
+        else if (s->simd_override == PRAIRIE_SCALE_SIMD_NEON)
+            s->simd = PRAIRIE_SCALE_SIMD_NEON;
 #endif
     }
 
@@ -1247,7 +1247,7 @@ static av_cold int init(AVFilterContext *ctx)
 
 static av_cold void uninit(AVFilterContext *ctx)
 {
-    SiloScaleContext *s = ctx->priv;
+    PrairieScaleContext *s = ctx->priv;
     plan1d_free(&s->plan_hy);
     plan1d_free(&s->plan_vy);
     plan1d_free(&s->plan_hc);
@@ -1259,7 +1259,7 @@ static av_cold void uninit(AVFilterContext *ctx)
 
 static int query_formats(AVFilterContext *ctx)
 {
-    SiloScaleContext *s = ctx->priv;
+    PrairieScaleContext *s = ctx->priv;
     AVFilterFormats *formats;
     int ret;
 
@@ -1277,7 +1277,7 @@ static int query_formats(AVFilterContext *ctx)
     return 0;
 }
 
-static int ensure_scale_plans(SiloScaleContext *s, int src_w, int src_h,
+static int ensure_scale_plans(PrairieScaleContext *s, int src_w, int src_h,
                               int src_cw, int src_ch,
                               int crop_x_odd, int crop_y_odd,
                               enum AVChromaLocation loc)
@@ -1294,11 +1294,11 @@ static int ensure_scale_plans(SiloScaleContext *s, int src_w, int src_h,
     double scale_x = (double)src_w / (double)s->out_w;
     double scale_y = (double)src_h / (double)s->out_h;
 
-    SiloScalePlan1D *new_hy = NULL, *new_vy = NULL, *new_hc = NULL, *new_vc = NULL;
+    PrairieScalePlan1D *new_hy = NULL, *new_vy = NULL, *new_hc = NULL, *new_vc = NULL;
     int rebuild_luma = (!s->plan_hy || !s->plan_vy || s->cur_src_w != src_w || s->cur_src_h != src_h);
     if (rebuild_luma) {
-        new_hy = plan1d_create(src_w, s->out_w, scale_x, (enum SiloScaleAlgo)s->algo, 0.0);
-        new_vy = plan1d_create(src_h, s->out_h, scale_y, (enum SiloScaleAlgo)s->algo, 0.0);
+        new_hy = plan1d_create(src_w, s->out_w, scale_x, (enum PrairieScaleAlgo)s->algo, 0.0);
+        new_vy = plan1d_create(src_h, s->out_h, scale_y, (enum PrairieScaleAlgo)s->algo, 0.0);
         if (!new_hy || !new_vy) {
             plan1d_free(&new_hy);
             plan1d_free(&new_vy);
@@ -1307,11 +1307,11 @@ static int ensure_scale_plans(SiloScaleContext *s, int src_w, int src_h,
     }
 
     double sx, sy;
-    silo_scale_chroma_shifts_420(loc, scale_x, scale_y, &sx, &sy);
+    prairie_scale_chroma_shifts_420(loc, scale_x, scale_y, &sx, &sy);
     sx += 0.5 * (double)crop_x_odd;
     sy += 0.5 * (double)crop_y_odd;
-    new_hc = plan1d_create(src_cw, s->out_cw, scale_x, (enum SiloScaleAlgo)s->algo, sx);
-    new_vc = plan1d_create(src_ch, s->out_ch, scale_y, (enum SiloScaleAlgo)s->algo, sy);
+    new_hc = plan1d_create(src_cw, s->out_cw, scale_x, (enum PrairieScaleAlgo)s->algo, sx);
+    new_vc = plan1d_create(src_ch, s->out_ch, scale_y, (enum PrairieScaleAlgo)s->algo, sy);
     if (!new_hc || !new_vc) {
         plan1d_free(&new_hy);
         plan1d_free(&new_vy);
@@ -1320,7 +1320,7 @@ static int ensure_scale_plans(SiloScaleContext *s, int src_w, int src_h,
         return AVERROR(ENOMEM);
     }
 
-    const SiloScalePlan1D *vy_eff = rebuild_luma ? new_vy : s->plan_vy;
+    const PrairieScalePlan1D *vy_eff = rebuild_luma ? new_vy : s->plan_vy;
     int req_y_ring_h = next_pow2(vy_eff->max_taps);
     int req_c_ring_h = next_pow2(new_vc->max_taps + 8);
     size_t req_row_ptrs = (size_t)FFMAX(vy_eff->max_taps, 2 * new_vc->max_taps);
@@ -1392,7 +1392,7 @@ static int config_props(AVFilterLink *outlink)
 {
     AVFilterContext *ctx = outlink->src;
     AVFilterLink *inlink = ctx->inputs[0];
-    SiloScaleContext *s  = ctx->priv;
+    PrairieScaleContext *s  = ctx->priv;
     int ret;
 
     s->in_fmt  = (enum AVPixelFormat)inlink->format;
@@ -1402,9 +1402,9 @@ static int config_props(AVFilterLink *outlink)
     s->in_cw   = (s->in_w + 1) >> 1;
     s->in_ch   = (s->in_h + 1) >> 1;
 
-    ret = silo_ff_resolve_scale_dims(s->in_w, s->in_h, s->opt_w, s->opt_h, &s->out_w, &s->out_h);
+    ret = prairie_ff_resolve_scale_dims(s->in_w, s->in_h, s->opt_w, s->opt_h, &s->out_w, &s->out_h);
     if (ret < 0) {
-        av_log(ctx, AV_LOG_ERROR, "silo_scale: invalid target dimensions w=%d h=%d for input %dx%d\n",
+        av_log(ctx, AV_LOG_ERROR, "prairie_scale: invalid target dimensions w=%d h=%d for input %dx%d\n",
                s->opt_w, s->opt_h, s->in_w, s->in_h);
         return ret;
     }
@@ -1468,7 +1468,7 @@ static int config_props(AVFilterLink *outlink)
 
     static const char *const simd_names[] = { "scalar", "AVX2", "AVX-512", "NEON" };
     av_log(ctx, AV_LOG_VERBOSE,
-           "silo_scale: %dx%d (%s) -> %dx%d (%s) algo=%d dither=%d SIMD=%s\n",
+           "prairie_scale: %dx%d (%s) -> %dx%d (%s) algo=%d dither=%d SIMD=%s\n",
            s->in_w, s->in_h, av_get_pix_fmt_name(s->in_fmt),
            s->out_w, s->out_h, av_get_pix_fmt_name(s->out_fmt),
            s->algo, s->effective_dither, simd_names[s->simd]);
@@ -1479,7 +1479,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
 {
     AVFilterContext *ctx = inlink->dst;
     AVFilterLink *outlink = ctx->outputs[0];
-    SiloScaleContext *s  = ctx->priv;
+    PrairieScaleContext *s  = ctx->priv;
     AVFrame *out;
     int ret;
 
@@ -1558,7 +1558,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                                            AV_SIDE_DATA_PROP_SIZE_DEPENDENT);
     }
 
-    SiloScaleTask task = {
+    PrairieScaleTask task = {
         .s       = s,
         .in      = in,
         .out     = out,
@@ -1596,21 +1596,21 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
     return ff_filter_frame(outlink, out);
 }
 
-#define OFFSET(x) offsetof(SiloScaleContext, x)
-static const AVOption silo_scale_options[] = {
-    { "w", "Output width (0=same, -2=preserve aspect even)", OFFSET(opt_w), AV_OPT_TYPE_INT, { .i64 = 0 }, -2, 16384, SILO_SCALE_OPT_FLAGS },
-    { "h", "Output height (0=same, -2=preserve aspect even)", OFFSET(opt_h), AV_OPT_TYPE_INT, { .i64 = 0 }, -2, 16384, SILO_SCALE_OPT_FLAGS },
-    SILO_SCALE_ALGO_OPTIONS(SiloScaleContext, algo),
-    { "format", "Output pixel format (same, yuv420p, nv12)", OFFSET(format_str), AV_OPT_TYPE_STRING, { .str = "same" }, 0, 0, SILO_SCALE_OPT_FLAGS },
-    { "dither", "Apply 4x4 ordered Bayer dithering (-1=auto, 0=off, 1=on)", OFFSET(dither), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 1, SILO_SCALE_OPT_FLAGS },
-    { "passthrough", "Zero-copy passthrough when 1:1 and format matches", OFFSET(passthrough), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, SILO_SCALE_OPT_FLAGS },
-    { "simd", "Override SIMD backend (-1=auto, 0=scalar, 1=avx2, 2=avx512, 3=neon)", OFFSET(simd_override), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 3, SILO_SCALE_OPT_FLAGS },
+#define OFFSET(x) offsetof(PrairieScaleContext, x)
+static const AVOption prairie_scale_options[] = {
+    { "w", "Output width (0=same, -2=preserve aspect even)", OFFSET(opt_w), AV_OPT_TYPE_INT, { .i64 = 0 }, -2, 16384, PRAIRIE_SCALE_OPT_FLAGS },
+    { "h", "Output height (0=same, -2=preserve aspect even)", OFFSET(opt_h), AV_OPT_TYPE_INT, { .i64 = 0 }, -2, 16384, PRAIRIE_SCALE_OPT_FLAGS },
+    PRAIRIE_SCALE_ALGO_OPTIONS(PrairieScaleContext, algo),
+    { "format", "Output pixel format (same, yuv420p, nv12)", OFFSET(format_str), AV_OPT_TYPE_STRING, { .str = "same" }, 0, 0, PRAIRIE_SCALE_OPT_FLAGS },
+    { "dither", "Apply 4x4 ordered Bayer dithering (-1=auto, 0=off, 1=on)", OFFSET(dither), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 1, PRAIRIE_SCALE_OPT_FLAGS },
+    { "passthrough", "Zero-copy passthrough when 1:1 and format matches", OFFSET(passthrough), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, PRAIRIE_SCALE_OPT_FLAGS },
+    { "simd", "Override SIMD backend (-1=auto, 0=scalar, 1=avx2, 2=avx512, 3=neon)", OFFSET(simd_override), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 3, PRAIRIE_SCALE_OPT_FLAGS },
     { NULL }
 };
 
-AVFILTER_DEFINE_CLASS(silo_scale);
+AVFILTER_DEFINE_CLASS(prairie_scale);
 
-static const AVFilterPad silo_scale_inputs[] = {
+static const AVFilterPad prairie_scale_inputs[] = {
     {
         .name         = "default",
         .type         = AVMEDIA_TYPE_VIDEO,
@@ -1618,7 +1618,7 @@ static const AVFilterPad silo_scale_inputs[] = {
     },
 };
 
-static const AVFilterPad silo_scale_outputs[] = {
+static const AVFilterPad prairie_scale_outputs[] = {
     {
         .name         = "default",
         .type         = AVMEDIA_TYPE_VIDEO,
@@ -1626,15 +1626,15 @@ static const AVFilterPad silo_scale_outputs[] = {
     },
 };
 
-const FFFilter ff_vf_silo_scale = {
-    .p.name        = "silo_scale",
-    .p.description = NULL_IF_CONFIG_SMALL("Silo SIMD SDR scaler and 10-bit->8-bit dither filter"),
-    .p.priv_class  = &silo_scale_class,
+const FFFilter ff_vf_prairie_scale = {
+    .p.name        = "prairie_scale",
+    .p.description = NULL_IF_CONFIG_SMALL("Prairie SIMD SDR scaler and 10-bit->8-bit dither filter"),
+    .p.priv_class  = &prairie_scale_class,
     .p.flags       = AVFILTER_FLAG_SLICE_THREADS,
-    .priv_size     = sizeof(SiloScaleContext),
+    .priv_size     = sizeof(PrairieScaleContext),
     .init          = init,
     .uninit        = uninit,
-    FILTER_INPUTS(silo_scale_inputs),
-    FILTER_OUTPUTS(silo_scale_outputs),
+    FILTER_INPUTS(prairie_scale_inputs),
+    FILTER_OUTPUTS(prairie_scale_outputs),
     FILTER_QUERY_FUNC(query_formats),
 };

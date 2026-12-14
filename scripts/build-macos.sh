@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Release build for Silo FFmpeg on macOS Apple Silicon (arm64 + Metal).
+# Release build for Prairie FFmpeg on macOS Apple Silicon (arm64 + Metal).
 # Requires Xcode with its Metal toolchain (xcrun metal / metallib; the Command Line
 # Tools alone lack it) and the Homebrew media libraries listed in MACOS_BREW_DEPS below.
 #
 # FFmpeg's own libraries link statically. The Homebrew libraries it uses are copied
 # into the tarball's lib/ directory and rewritten to load from there, so the tarball
 # runs on a Mac without Homebrew and keeps working when Homebrew upgrades.
-# Output: OUT_DIR/silo-ffmpeg-<version>-macos-arm64.tar.gz and its .sha256. The tarball
-# holds one silo-ffmpeg/ directory with bin/, lib/ and share/licenses/silo-ffmpeg/.
+# Output: OUT_DIR/prairie-ffmpeg-<version>-macos-arm64.tar.gz and its .sha256. The tarball
+# holds one prairie-ffmpeg/ directory with bin/, lib/ and share/licenses/prairie-ffmpeg/.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -31,11 +31,11 @@ OUT_DIR="${OUT_DIR:-$REPO_ROOT/dist}"
 # the packaging step records the highest minimum among all files in the tarball.
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 
-# Commit recorded in the tarball's share/licenses/silo-ffmpeg/SOURCE manifest.
-if [[ -z "${SILO_FFMPEG_COMMIT:-}" ]]; then
-    SILO_FFMPEG_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
-    if [[ -n "$SILO_FFMPEG_COMMIT" && -n "$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null)" ]]; then
-        SILO_FFMPEG_COMMIT="${SILO_FFMPEG_COMMIT}-dirty"
+# Commit recorded in the tarball's share/licenses/prairie-ffmpeg/SOURCE manifest.
+if [[ -z "${PRAIRIE_FFMPEG_COMMIT:-}" ]]; then
+    PRAIRIE_FFMPEG_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
+    if [[ -n "$PRAIRIE_FFMPEG_COMMIT" && -n "$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null)" ]]; then
+        PRAIRIE_FFMPEG_COMMIT="${PRAIRIE_FFMPEG_COMMIT}-dirty"
     fi
 fi
 
@@ -79,7 +79,7 @@ export PKG_CONFIG_PATH="$BREW_PREFIX/lib/pkgconfig:$BREW_PREFIX/share/pkgconfig:
 # configuration under the Homebrew prefix).
 "$SRC_DIR/configure" \
     --prefix="$PREFIX_DIR" \
-    --extra-version="Silo-${SILO_FFMPEG_VERSION}" \
+    --extra-version="Prairie-${PRAIRIE_FFMPEG_VERSION}" \
     --disable-doc \
     --disable-ffplay \
     --disable-debug \
@@ -117,8 +117,8 @@ make -j"$NCPU" install
 # --- Package a self-contained tarball -------------------------------------------------
 
 STAGE_ROOT="$WORK_DIR/stage"
-STAGE="$STAGE_ROOT/silo-ffmpeg"
-LIC="$STAGE/share/licenses/silo-ffmpeg"
+STAGE="$STAGE_ROOT/prairie-ffmpeg"
+LIC="$STAGE/share/licenses/prairie-ffmpeg"
 rm -rf "$STAGE_ROOT"
 mkdir -p "$STAGE/bin" "$STAGE/lib" "$LIC"
 cp "$PREFIX_DIR/bin/ffmpeg" "$PREFIX_DIR/bin/ffprobe" "$STAGE/bin/"
@@ -218,7 +218,7 @@ done | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)"
 
 # Run the bundled binary with Homebrew out of reach to prove it loads only its own copies.
 FILTERS="$(env -i PATH=/usr/bin:/bin DYLD_FALLBACK_LIBRARY_PATH=/nonexistent "$STAGE/bin/ffmpeg" -hide_banner -filters)"
-for f in silo_tonemap silo_tonemap_vt silo_subtitles_vt silo_tonemap_opencl silo_scale silo_scale_vt silo_scale_opencl subtitles zscale; do
+for f in prairie_tonemap prairie_tonemap_vt prairie_subtitles_vt prairie_tonemap_opencl prairie_scale prairie_scale_vt prairie_scale_opencl subtitles zscale; do
     if ! grep -qE "^ [^ ]+ $f " <<<"$FILTERS"; then
         echo "Error: the packaged ffmpeg does not list the $f filter" >&2
         exit 1
@@ -233,7 +233,7 @@ for opt in -vbr -lookahead -vbv_buf_dur; do
 done
 env -i PATH=/usr/bin:/bin "$STAGE/bin/ffprobe" -hide_banner -version >/dev/null
 
-# Licenses: Silo FFmpeg's own, then each bundled Homebrew library's.
+# Licenses: Prairie FFmpeg's own, then each bundled Homebrew library's.
 cp "$REPO_ROOT/LICENSE.md" "$REPO_ROOT/NOTICE" "$REPO_ROOT/COPYING.GPLv3" "$REPO_ROOT/COPYING.LGPLv2.1" "$LIC/"
 while read -r keg version; do
     [[ -z "$keg" ]] && continue
@@ -251,7 +251,7 @@ while read -r keg version; do
     fi
 done <<<"$KEGS"
 {
-    echo "silo-ffmpeg ${SILO_FFMPEG_VERSION} ${SILO_FFMPEG_COMMIT:-unknown}"
+    echo "prairie-ffmpeg ${PRAIRIE_FFMPEG_VERSION} ${PRAIRIE_FFMPEG_COMMIT:-unknown}"
     echo "jellyfin-ffmpeg ${JELLYFIN_FFMPEG_TAG} $(git -C "$SRC_DIR" rev-parse HEAD)"
     echo "macos-minimum ${MIN_MACOS}"
     echo "built-on macOS $(sw_vers -productVersion), $(xcodebuild -version 2>/dev/null | head -1 || echo 'Command Line Tools')"
@@ -259,8 +259,8 @@ done <<<"$KEGS"
     sed 's/^/  /' <<<"$KEGS"
 } > "$LIC/SOURCE"
 
-TARBALL="$OUT_DIR/silo-ffmpeg-${SILO_FFMPEG_VERSION}-macos-arm64.tar.gz"
-COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --no-xattrs -C "$STAGE_ROOT" -cf - silo-ffmpeg | gzip -n > "$TARBALL"
+TARBALL="$OUT_DIR/prairie-ffmpeg-${PRAIRIE_FFMPEG_VERSION}-macos-arm64.tar.gz"
+COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --no-xattrs -C "$STAGE_ROOT" -cf - prairie-ffmpeg | gzip -n > "$TARBALL"
 (cd "$OUT_DIR" && shasum -a 256 "$(basename "$TARBALL")" > "$(basename "$TARBALL").sha256")
 echo "Packaged: $TARBALL (macOS ${MIN_MACOS} or later)"
 cat "$LIC/SOURCE"

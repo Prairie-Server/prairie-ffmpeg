@@ -1,5 +1,5 @@
 /*
- * Silo high-speed GPU OpenCL anti-aliased SDR scaler & 10-bit->8-bit dither filter.
+ * Prairie high-speed GPU OpenCL anti-aliased SDR scaler & 10-bit->8-bit dither filter.
  *
  * Uses CPU-precomputed hardware-bilinear tap-pair folding (2x fewer texture reads)
  * into 2D-tiled CL_HALF_FLOAT intermediates on Intel Arc / UHD / AMD / NVIDIA,
@@ -26,10 +26,10 @@
 #include "filters.h"
 #include "formats.h"
 #include "opencl.h"
-#include "silo_scale_common.h"
+#include "prairie_scale_common.h"
 #include "video.h"
 
-extern const char *ff_source_silo_scale_cl;
+extern const char *ff_source_prairie_scale_cl;
 
 static const enum AVPixelFormat supported_in_formats[] = {
     AV_PIX_FMT_NV12,
@@ -45,7 +45,7 @@ static const enum AVPixelFormat supported_out_formats[] = {
     AV_PIX_FMT_YUV420P,
 };
 
-typedef struct SiloScaleOpenCLContext {
+typedef struct PrairieScaleOpenCLContext {
     OpenCLFilterContext ocf;
 
     int opt_w;
@@ -89,7 +89,7 @@ typedef struct SiloScaleOpenCLContext {
     int cur_src_w, cur_src_h;
     int cur_src_cw, cur_src_ch;
     enum AVChromaLocation cur_chroma_loc;
-} SiloScaleOpenCLContext;
+} PrairieScaleOpenCLContext;
 
 static int fmt_in_list(enum AVPixelFormat fmt, const enum AVPixelFormat *list, int n)
 {
@@ -99,14 +99,14 @@ static int fmt_in_list(enum AVPixelFormat fmt, const enum AVPixelFormat *list, i
     return 0;
 }
 
-static av_cold int silo_scale_opencl_init(AVFilterContext *avctx)
+static av_cold int prairie_scale_opencl_init(AVFilterContext *avctx)
 {
     return ff_opencl_filter_init(avctx);
 }
 
 static void release_cl_resources(AVFilterContext *avctx)
 {
-    SiloScaleOpenCLContext *ctx = avctx->priv;
+    PrairieScaleOpenCLContext *ctx = avctx->priv;
     cl_int cle;
 
     CL_RELEASE_MEMORY(ctx->vuv_taps_buf);  ctx->vuv_taps_buf  = NULL;
@@ -131,19 +131,19 @@ static void release_cl_resources(AVFilterContext *avctx)
     if (ctx->command_queue) {
         cle = clReleaseCommandQueue(ctx->command_queue);
         if (cle != CL_SUCCESS)
-            av_log(avctx, AV_LOG_ERROR, "silo_scale_opencl: release queue failed: %d\n", cle);
+            av_log(avctx, AV_LOG_ERROR, "prairie_scale_opencl: release queue failed: %d\n", cle);
         ctx->command_queue = NULL;
     }
     if (ctx->ocf.program) {
         cle = clReleaseProgram(ctx->ocf.program);
         if (cle != CL_SUCCESS)
-            av_log(avctx, AV_LOG_ERROR, "silo_scale_opencl: release program failed: %d\n", cle);
+            av_log(avctx, AV_LOG_ERROR, "prairie_scale_opencl: release program failed: %d\n", cle);
         ctx->ocf.program = NULL;
     }
     ctx->initialised = 0;
 }
 
-static av_cold void silo_scale_opencl_uninit(AVFilterContext *avctx)
+static av_cold void prairie_scale_opencl_uninit(AVFilterContext *avctx)
 {
     release_cl_resources(avctx);
     ff_opencl_filter_uninit(avctx);
@@ -151,12 +151,12 @@ static av_cold void silo_scale_opencl_uninit(AVFilterContext *avctx)
 
 static int load_program_safe(AVFilterContext *avctx, const char *src)
 {
-    SiloScaleOpenCLContext *ctx = avctx->priv;
+    PrairieScaleOpenCLContext *ctx = avctx->priv;
     cl_int cle;
 
     ctx->ocf.program = clCreateProgramWithSource(ctx->ocf.hwctx->context, 1, &src, NULL, &cle);
     if (!ctx->ocf.program || cle != CL_SUCCESS) {
-        av_log(avctx, AV_LOG_ERROR, "silo_scale_opencl: clCreateProgramWithSource failed: %d\n", cle);
+        av_log(avctx, AV_LOG_ERROR, "prairie_scale_opencl: clCreateProgramWithSource failed: %d\n", cle);
         return AVERROR(EIO);
     }
 
@@ -164,7 +164,7 @@ static int load_program_safe(AVFilterContext *avctx, const char *src)
                          "-cl-finite-math-only", NULL, NULL);
     if (cle != CL_SUCCESS) {
         size_t log_len = 0;
-        av_log(avctx, AV_LOG_ERROR, "silo_scale_opencl: clBuildProgram failed: %d\n", cle);
+        av_log(avctx, AV_LOG_ERROR, "prairie_scale_opencl: clBuildProgram failed: %d\n", cle);
         if (clGetProgramBuildInfo(ctx->ocf.program, ctx->ocf.hwctx->device_id,
                                   CL_PROGRAM_BUILD_LOG, 0, NULL, &log_len) == CL_SUCCESS && log_len > 0) {
             char *buf = av_malloc(log_len + 1);
@@ -193,14 +193,14 @@ static int load_program_safe(AVFilterContext *avctx, const char *src)
  */
 static int build_bilinear_table_cl(AVFilterContext *avctx,
                                    int crop_off, int in_dim, int out_dim, double scale,
-                                   enum SiloScaleAlgo algo,
+                                   enum PrairieScaleAlgo algo,
                                    double shift, float scale_mult,
                                    cl_mem *out_spans, cl_mem *out_taps)
 {
-    SiloScaleOpenCLContext *ctx = avctx->priv;
+    PrairieScaleOpenCLContext *ctx = avctx->priv;
     const double fs     = fmax(scale, 1.0);
     const double inv_fs = 1.0 / fs;
-    const double rad    = (double)silo_scale_kernel_radius(algo) * fs;
+    const double rad    = (double)prairie_scale_kernel_radius(algo) * fs;
     const int max_raw   = (int)ceil(2.0 * rad) + 4;
     const double coord_lo = (double)crop_off + 0.5;
     const double coord_hi = (double)crop_off + (double)in_dim - 0.5;
@@ -227,7 +227,7 @@ static int build_bilinear_table_cl(AVFilterContext *avctx,
         double wsum = 0.0;
 
         for (int ix = i0; ix <= i1; ix++) {
-            double w = silo_scale_kernel_weight(algo, (c - (double)ix) * inv_fs);
+            double w = prairie_scale_kernel_weight(algo, (c - (double)ix) * inv_fs);
             int sx = av_clip(ix, 0, in_dim - 1);
             wsum += w;
             if (m > 0 && raw_idx[m - 1] == sx) {
@@ -290,12 +290,12 @@ static int build_bilinear_table_cl(AVFilterContext *avctx,
     *out_spans = clCreateBuffer(ctx->ocf.hwctx->context,
                                 CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
                                 (size_t)out_dim * sizeof(*spans), spans, &cle);
-    CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: create span buffer failed: %d\n", cle);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "prairie_scale_opencl: create span buffer failed: %d\n", cle);
 
     *out_taps = clCreateBuffer(ctx->ocf.hwctx->context,
                                CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
                                tap_cnt * sizeof(*taps), taps, &cle);
-    CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: create tap buffer failed: %d\n", cle);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "prairie_scale_opencl: create tap buffer failed: %d\n", cle);
 
     err = 0;
     goto done;
@@ -328,7 +328,7 @@ static cl_mem create_intermediate_image_cl(AVFilterContext *avctx,
         if (img && cle == CL_SUCCESS) {
             if (i > 0) {
                 av_log(avctx, AV_LOG_VERBOSE,
-                       "silo_scale_opencl: using fallback intermediate image format #%zu\n", i);
+                       "prairie_scale_opencl: using fallback intermediate image format #%zu\n", i);
             }
             *out_cle = CL_SUCCESS;
             return img;
@@ -342,7 +342,7 @@ static cl_mem create_intermediate_image_cl(AVFilterContext *avctx,
 
 static int ensure_opencl_separable(AVFilterContext *avctx)
 {
-    SiloScaleOpenCLContext *ctx = avctx->priv;
+    PrairieScaleOpenCLContext *ctx = avctx->priv;
     cl_int cle;
     int err;
 
@@ -350,37 +350,37 @@ static int ensure_opencl_separable(AVFilterContext *avctx)
         ctx->horiz_y_img && ctx->horiz_uv_img)
         return 0;
 
-    const char *huv_name = (ctx->in_planes == 2) ? "silo_scale_h_uv_sp_cl" : "silo_scale_h_uv_p_cl";
-    const char *vuv_name = (ctx->out_planes == 2) ? "silo_scale_v_uv_sp_cl" : "silo_scale_v_uv_p_cl";
+    const char *huv_name = (ctx->in_planes == 2) ? "prairie_scale_h_uv_sp_cl" : "prairie_scale_h_uv_p_cl";
+    const char *vuv_name = (ctx->out_planes == 2) ? "prairie_scale_v_uv_sp_cl" : "prairie_scale_v_uv_p_cl";
 
     if (!ctx->kernel_h_y) {
-        ctx->kernel_h_y = clCreateKernel(ctx->ocf.program, "silo_scale_h_y_cl", &cle);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: create kernel_h_y failed: %d\n", cle);
+        ctx->kernel_h_y = clCreateKernel(ctx->ocf.program, "prairie_scale_h_y_cl", &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "prairie_scale_opencl: create kernel_h_y failed: %d\n", cle);
     }
     if (!ctx->kernel_h_uv) {
         ctx->kernel_h_uv = clCreateKernel(ctx->ocf.program, huv_name, &cle);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: create %s failed: %d\n", huv_name, cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "prairie_scale_opencl: create %s failed: %d\n", huv_name, cle);
     }
     if (!ctx->kernel_v_y) {
-        ctx->kernel_v_y = clCreateKernel(ctx->ocf.program, "silo_scale_v_y_cl", &cle);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: create kernel_v_y failed: %d\n", cle);
+        ctx->kernel_v_y = clCreateKernel(ctx->ocf.program, "prairie_scale_v_y_cl", &cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "prairie_scale_opencl: create kernel_v_y failed: %d\n", cle);
     }
     if (!ctx->kernel_v_uv) {
         ctx->kernel_v_uv = clCreateKernel(ctx->ocf.program, vuv_name, &cle);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: create %s failed: %d\n", vuv_name, cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "prairie_scale_opencl: create %s failed: %d\n", vuv_name, cle);
     }
 
     if (!ctx->horiz_y_img) {
         cl_image_desc desc_hy = { .image_type = CL_MEM_OBJECT_IMAGE2D, .image_width = (size_t)ctx->out_w, .image_height = (size_t)ctx->in_h };
         ctx->horiz_y_img = create_intermediate_image_cl(avctx, ctx->ocf.hwctx->context,
                                                         CL_R, &desc_hy, &cle);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: alloc horiz_y_img failed: %d\n", cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "prairie_scale_opencl: alloc horiz_y_img failed: %d\n", cle);
     }
     if (!ctx->horiz_uv_img) {
         cl_image_desc desc_huv = { .image_type = CL_MEM_OBJECT_IMAGE2D, .image_width = (size_t)ctx->out_cw, .image_height = (size_t)ctx->in_ch };
         ctx->horiz_uv_img = create_intermediate_image_cl(avctx, ctx->ocf.hwctx->context,
                                                          CL_RG, &desc_huv, &cle);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: alloc horiz_uv_img failed: %d\n", cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "prairie_scale_opencl: alloc horiz_uv_img failed: %d\n", cle);
     }
 
     ctx->tables_valid = 0;
@@ -391,15 +391,15 @@ fail:
 
 static int ensure_opencl_fast(AVFilterContext *avctx)
 {
-    SiloScaleOpenCLContext *ctx = avctx->priv;
+    PrairieScaleOpenCLContext *ctx = avctx->priv;
     cl_int cle;
     int err;
 
     if (ctx->kernel_fast)
         return 0;
 
-    ctx->kernel_fast = clCreateKernel(ctx->ocf.program, "silo_scale_fast_sp_to_sp_cl", &cle);
-    CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: create kernel_fast failed: %d\n", cle);
+    ctx->kernel_fast = clCreateKernel(ctx->ocf.program, "prairie_scale_fast_sp_to_sp_cl", &cle);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "prairie_scale_opencl: create kernel_fast failed: %d\n", cle);
     return 0;
 fail:
     return err;
@@ -407,17 +407,17 @@ fail:
 
 static int init_cl(AVFilterContext *avctx)
 {
-    SiloScaleOpenCLContext *ctx = avctx->priv;
+    PrairieScaleOpenCLContext *ctx = avctx->priv;
     cl_int cle;
     int err;
 
-    err = load_program_safe(avctx, ff_source_silo_scale_cl);
+    err = load_program_safe(avctx, ff_source_prairie_scale_cl);
     if (err < 0)
         return err;
 
     ctx->command_queue = clCreateCommandQueue(ctx->ocf.hwctx->context,
                                               ctx->ocf.hwctx->device_id, 0, &cle);
-    CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: clCreateCommandQueue failed: %d\n", cle);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "prairie_scale_opencl: clCreateCommandQueue failed: %d\n", cle);
 
     if (ctx->use_separable) {
         err = ensure_opencl_separable(avctx);
@@ -436,26 +436,26 @@ fail:
     return err;
 }
 
-static int silo_scale_opencl_config_output(AVFilterLink *outlink)
+static int prairie_scale_opencl_config_output(AVFilterLink *outlink)
 {
     AVFilterContext *avctx = outlink->src;
     AVFilterLink *inlink   = avctx->inputs[0];
     FilterLink *inl        = ff_filter_link(inlink);
     FilterLink *outl       = ff_filter_link(outlink);
-    SiloScaleOpenCLContext *ctx = avctx->priv;
+    PrairieScaleOpenCLContext *ctx = avctx->priv;
     AVHWFramesContext *in_frames_ctx;
     const AVPixFmtDescriptor *in_desc;
     int ret;
 
     if (!inl->hw_frames_ctx) {
-        av_log(avctx, AV_LOG_ERROR, "silo_scale_opencl requires an OpenCL hardware frames context\n");
+        av_log(avctx, AV_LOG_ERROR, "prairie_scale_opencl requires an OpenCL hardware frames context\n");
         return AVERROR(EINVAL);
     }
 
     in_frames_ctx = (AVHWFramesContext *)inl->hw_frames_ctx->data;
     ctx->in_fmt   = in_frames_ctx->sw_format;
     if (!fmt_in_list(ctx->in_fmt, supported_in_formats, FF_ARRAY_ELEMS(supported_in_formats))) {
-        av_log(avctx, AV_LOG_ERROR, "silo_scale_opencl: unsupported input sw format %s\n",
+        av_log(avctx, AV_LOG_ERROR, "prairie_scale_opencl: unsupported input sw format %s\n",
                av_get_pix_fmt_name(ctx->in_fmt));
         return AVERROR(ENOSYS);
     }
@@ -466,7 +466,7 @@ static int silo_scale_opencl_config_output(AVFilterLink *outlink)
         ctx->out_fmt = ctx->format;
 
     if (!fmt_in_list(ctx->out_fmt, supported_out_formats, FF_ARRAY_ELEMS(supported_out_formats))) {
-        av_log(avctx, AV_LOG_ERROR, "silo_scale_opencl: unsupported output sw format %s\n",
+        av_log(avctx, AV_LOG_ERROR, "prairie_scale_opencl: unsupported output sw format %s\n",
                av_get_pix_fmt_name(ctx->out_fmt));
         return AVERROR(ENOSYS);
     }
@@ -482,7 +482,7 @@ static int silo_scale_opencl_config_output(AVFilterLink *outlink)
     ctx->in_cw      = (ctx->in_w + 1) >> 1;
     ctx->in_ch      = (ctx->in_h + 1) >> 1;
 
-    ret = silo_ff_resolve_scale_dims(ctx->in_w, ctx->in_h, ctx->opt_w, ctx->opt_h, &ctx->out_w, &ctx->out_h);
+    ret = prairie_ff_resolve_scale_dims(ctx->in_w, ctx->in_h, ctx->opt_w, ctx->opt_h, &ctx->out_w, &ctx->out_h);
     if (ret < 0)
         return ret;
     ctx->out_cw    = ctx->out_w >> 1;
@@ -504,7 +504,7 @@ static int silo_scale_opencl_config_output(AVFilterLink *outlink)
      * fast 1-pass kernel for 1:1 semi-planar format conversion and magnification. */
     int is_downscale = (ctx->out_w < ctx->in_w || ctx->out_h < ctx->in_h);
     ctx->use_separable = (ctx->in_planes != 2 || ctx->out_planes != 2 ||
-                          (ctx->is_scaled && (ctx->algo != SILO_SCALE_BILINEAR || is_downscale)));
+                          (ctx->is_scaled && (ctx->algo != PRAIRIE_SCALE_BILINEAR || is_downscale)));
 
     if (ctx->initialised)
         release_cl_resources(avctx);
@@ -537,11 +537,11 @@ static int silo_scale_opencl_config_output(AVFilterLink *outlink)
     return 0;
 }
 
-static int silo_scale_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input)
+static int prairie_scale_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input)
 {
     AVFilterContext *avctx = inlink->dst;
     AVFilterLink *outlink  = avctx->outputs[0];
-    SiloScaleOpenCLContext *ctx = avctx->priv;
+    PrairieScaleOpenCLContext *ctx = avctx->priv;
     AVFrame *output = NULL;
     size_t global_work[2], local_work[2];
     cl_int cle;
@@ -605,7 +605,7 @@ static int silo_scale_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input)
     int frame_scaled = (src_w != ctx->out_w || src_h != ctx->out_h || has_crop);
     int frame_downscale = (src_w > ctx->out_w || src_h > ctx->out_h);
     int frame_use_sep = (ctx->in_planes != 2 || ctx->out_planes != 2 ||
-                         (frame_scaled && (ctx->algo != SILO_SCALE_BILINEAR || frame_downscale)));
+                         (frame_scaled && (ctx->algo != PRAIRIE_SCALE_BILINEAR || frame_downscale)));
     if (frame_scaled) {
         AVRational in_sar = input->sample_aspect_ratio.num ? input->sample_aspect_ratio : inlink->sample_aspect_ratio;
         if (has_crop && in_sar.num > 0 && in_sar.den > 0) {
@@ -644,20 +644,20 @@ static int silo_scale_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input)
             double scale_x = (double)src_w / (double)ctx->out_w;
             double scale_y = (double)src_h / (double)ctx->out_h;
             double csx, csy;
-            silo_scale_chroma_shifts_420(loc, scale_x, scale_y, &csx, &csy);
+            prairie_scale_chroma_shifts_420(loc, scale_x, scale_y, &csx, &csy);
             csx += 0.5 * (double)crop_x_odd;
             csy += 0.5 * (double)crop_y_odd;
-            err = build_bilinear_table_cl(avctx, crop_x, src_w, ctx->out_w, scale_x, (enum SiloScaleAlgo)ctx->algo,
+            err = build_bilinear_table_cl(avctx, crop_x, src_w, ctx->out_w, scale_x, (enum PrairieScaleAlgo)ctx->algo,
                                           0.0, ctx->norm_scale, &ctx->hy_spans_buf, &ctx->hy_taps_buf);
             if (err < 0) goto fail;
             /* V-pass reads our own compact intermediate [0..src_h-1], so crop_off = 0 */
-            err = build_bilinear_table_cl(avctx, 0, src_h, ctx->out_h, scale_y, (enum SiloScaleAlgo)ctx->algo,
+            err = build_bilinear_table_cl(avctx, 0, src_h, ctx->out_h, scale_y, (enum PrairieScaleAlgo)ctx->algo,
                                           0.0, 1.0f, &ctx->vy_spans_buf, &ctx->vy_taps_buf);
             if (err < 0) goto fail;
-            err = build_bilinear_table_cl(avctx, crop_cx, src_cw, ctx->out_cw, scale_x, (enum SiloScaleAlgo)ctx->algo,
+            err = build_bilinear_table_cl(avctx, crop_cx, src_cw, ctx->out_cw, scale_x, (enum PrairieScaleAlgo)ctx->algo,
                                           csx, ctx->norm_scale, &ctx->huv_spans_buf, &ctx->huv_taps_buf);
             if (err < 0) goto fail;
-            err = build_bilinear_table_cl(avctx, 0, src_ch, ctx->out_ch, scale_y, (enum SiloScaleAlgo)ctx->algo,
+            err = build_bilinear_table_cl(avctx, 0, src_ch, ctx->out_ch, scale_y, (enum PrairieScaleAlgo)ctx->algo,
                                           csy, 1.0f, &ctx->vuv_spans_buf, &ctx->vuv_taps_buf);
             if (err < 0) goto fail;
             ctx->cur_crop_x     = crop_x;
@@ -687,7 +687,7 @@ static int silo_scale_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input)
         global_work[0] = FFALIGN((size_t)ctx->out_w, local_work[0]);
         global_work[1] = FFALIGN((size_t)((src_h + 3) >> 2), local_work[1]);
         cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_h_y, 2, NULL, global_work, local_work, 0, NULL, NULL);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: enqueue h_y failed: %d\n", cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "prairie_scale_opencl: enqueue h_y failed: %d\n", cle);
 
         /* 2. H-UV (4 rows/thread) */
         int arg_i = 0;
@@ -705,7 +705,7 @@ static int silo_scale_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input)
         global_work[0] = FFALIGN((size_t)ctx->out_cw, local_work[0]);
         global_work[1] = FFALIGN((size_t)((src_ch + 3) >> 2), local_work[1]);
         cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_h_uv, 2, NULL, global_work, local_work, 0, NULL, NULL);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: enqueue h_uv failed: %d\n", cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "prairie_scale_opencl: enqueue h_uv failed: %d\n", cle);
 
         /* 3. V-Y (4 cols/thread) */
         CL_SET_KERNEL_ARG(ctx->kernel_v_y, 0, cl_mem, &ctx->horiz_y_img);
@@ -719,7 +719,7 @@ static int silo_scale_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input)
         global_work[0] = FFALIGN((size_t)((ctx->out_w + 3) >> 2), local_work[0]);
         global_work[1] = FFALIGN((size_t)ctx->out_h, local_work[1]);
         cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_v_y, 2, NULL, global_work, local_work, 0, NULL, NULL);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: enqueue v_y failed: %d\n", cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "prairie_scale_opencl: enqueue v_y failed: %d\n", cle);
 
         /* 4. V-UV (4 cols/thread) */
         arg_i = 0;
@@ -737,12 +737,12 @@ static int silo_scale_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input)
         global_work[0] = FFALIGN((size_t)((ctx->out_cw + 3) >> 2), local_work[0]);
         global_work[1] = FFALIGN((size_t)ctx->out_ch, local_work[1]);
         cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_v_uv, 2, NULL, global_work, local_work, 0, NULL, NULL);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: enqueue v_uv failed: %d\n", cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "prairie_scale_opencl: enqueue v_uv failed: %d\n", cle);
     } else {
         double scale_x = (double)src_w / (double)ctx->out_w;
         double scale_y = (double)src_h / (double)ctx->out_h;
         double csx, csy;
-        silo_scale_chroma_shifts_420(input->chroma_location, scale_x, scale_y, &csx, &csy);
+        prairie_scale_chroma_shifts_420(input->chroma_location, scale_x, scale_y, &csx, &csy);
         csx += 0.5 * (double)crop_x_odd;
         csy += 0.5 * (double)crop_y_odd;
         cl_int4 in_crop = {{ (cl_int)crop_x, (cl_int)crop_y, (cl_int)src_w, (cl_int)src_h }};
@@ -775,11 +775,11 @@ static int silo_scale_opencl_filter_frame(AVFilterLink *inlink, AVFrame *input)
         global_work[0] = FFALIGN((size_t)((ctx->out_w + 1) >> 1), local_work[0]);
         global_work[1] = FFALIGN((size_t)((ctx->out_h + 1) >> 1), local_work[1]);
         cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel_fast, 2, NULL, global_work, local_work, 0, NULL, NULL);
-        CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: enqueue kernel_fast failed: %d\n", cle);
+        CL_FAIL_ON_ERROR(AVERROR(EIO), "prairie_scale_opencl: enqueue kernel_fast failed: %d\n", cle);
     }
 
     cle = clFinish(ctx->command_queue);
-    CL_FAIL_ON_ERROR(AVERROR(EIO), "silo_scale_opencl: clFinish failed: %d\n", cle);
+    CL_FAIL_ON_ERROR(AVERROR(EIO), "prairie_scale_opencl: clFinish failed: %d\n", cle);
 
     av_frame_free(&input);
     return ff_filter_frame(outlink, output);
@@ -792,45 +792,45 @@ fail:
     return err;
 }
 
-#define OFFSET(x) offsetof(SiloScaleOpenCLContext, x)
-static const AVOption silo_scale_opencl_options[] = {
-    { "w", "Output width (0=same, -2=preserve aspect even)", OFFSET(opt_w), AV_OPT_TYPE_INT, { .i64 = 0 }, -2, 16384, SILO_SCALE_OPT_FLAGS },
-    { "h", "Output height (0=same, -2=preserve aspect even)", OFFSET(opt_h), AV_OPT_TYPE_INT, { .i64 = 0 }, -2, 16384, SILO_SCALE_OPT_FLAGS },
-    SILO_SCALE_ALGO_OPTIONS(SiloScaleOpenCLContext, algo),
-    { "format", "Output pixel format (none/same, nv12, yuv420p)", OFFSET(format), AV_OPT_TYPE_PIXEL_FMT, { .i64 = AV_PIX_FMT_NONE }, AV_PIX_FMT_NONE, INT_MAX, SILO_SCALE_OPT_FLAGS },
-    { "dither", "Apply 8x8 ordered Bayer dithering (-1=auto, 0=off, 1=on)", OFFSET(dither), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 1, SILO_SCALE_OPT_FLAGS },
-    { "passthrough", "Zero-copy passthrough when 1:1 and format matches", OFFSET(passthrough), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, SILO_SCALE_OPT_FLAGS },
+#define OFFSET(x) offsetof(PrairieScaleOpenCLContext, x)
+static const AVOption prairie_scale_opencl_options[] = {
+    { "w", "Output width (0=same, -2=preserve aspect even)", OFFSET(opt_w), AV_OPT_TYPE_INT, { .i64 = 0 }, -2, 16384, PRAIRIE_SCALE_OPT_FLAGS },
+    { "h", "Output height (0=same, -2=preserve aspect even)", OFFSET(opt_h), AV_OPT_TYPE_INT, { .i64 = 0 }, -2, 16384, PRAIRIE_SCALE_OPT_FLAGS },
+    PRAIRIE_SCALE_ALGO_OPTIONS(PrairieScaleOpenCLContext, algo),
+    { "format", "Output pixel format (none/same, nv12, yuv420p)", OFFSET(format), AV_OPT_TYPE_PIXEL_FMT, { .i64 = AV_PIX_FMT_NONE }, AV_PIX_FMT_NONE, INT_MAX, PRAIRIE_SCALE_OPT_FLAGS },
+    { "dither", "Apply 8x8 ordered Bayer dithering (-1=auto, 0=off, 1=on)", OFFSET(dither), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 1, PRAIRIE_SCALE_OPT_FLAGS },
+    { "passthrough", "Zero-copy passthrough when 1:1 and format matches", OFFSET(passthrough), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, PRAIRIE_SCALE_OPT_FLAGS },
     { NULL }
 };
 
-AVFILTER_DEFINE_CLASS(silo_scale_opencl);
+AVFILTER_DEFINE_CLASS(prairie_scale_opencl);
 
-static const AVFilterPad silo_scale_opencl_inputs[] = {
+static const AVFilterPad prairie_scale_opencl_inputs[] = {
     {
         .name         = "default",
         .type         = AVMEDIA_TYPE_VIDEO,
-        .filter_frame = &silo_scale_opencl_filter_frame,
+        .filter_frame = &prairie_scale_opencl_filter_frame,
         .config_props = &ff_opencl_filter_config_input,
     },
 };
 
-static const AVFilterPad silo_scale_opencl_outputs[] = {
+static const AVFilterPad prairie_scale_opencl_outputs[] = {
     {
         .name         = "default",
         .type         = AVMEDIA_TYPE_VIDEO,
-        .config_props = &silo_scale_opencl_config_output,
+        .config_props = &prairie_scale_opencl_config_output,
     },
 };
 
-const FFFilter ff_vf_silo_scale_opencl = {
-    .p.name         = "silo_scale_opencl",
-    .p.description  = NULL_IF_CONFIG_SMALL("Silo GPU-accelerated anti-aliased SDR scaler (OpenCL)"),
-    .priv_size      = sizeof(SiloScaleOpenCLContext),
-    .p.priv_class   = &silo_scale_opencl_class,
-    .init           = &silo_scale_opencl_init,
-    .uninit         = &silo_scale_opencl_uninit,
-    FILTER_INPUTS(silo_scale_opencl_inputs),
-    FILTER_OUTPUTS(silo_scale_opencl_outputs),
+const FFFilter ff_vf_prairie_scale_opencl = {
+    .p.name         = "prairie_scale_opencl",
+    .p.description  = NULL_IF_CONFIG_SMALL("Prairie GPU-accelerated anti-aliased SDR scaler (OpenCL)"),
+    .priv_size      = sizeof(PrairieScaleOpenCLContext),
+    .p.priv_class   = &prairie_scale_opencl_class,
+    .init           = &prairie_scale_opencl_init,
+    .uninit         = &prairie_scale_opencl_uninit,
+    FILTER_INPUTS(prairie_scale_opencl_inputs),
+    FILTER_OUTPUTS(prairie_scale_opencl_outputs),
     FILTER_SINGLE_PIXFMT(AV_PIX_FMT_OPENCL),
     .flags_internal = FF_FILTER_FLAG_HWFRAME_AWARE,
     .p.flags        = AVFILTER_FLAG_HWDEVICE,

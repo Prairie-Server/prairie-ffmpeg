@@ -1,5 +1,5 @@
 /*
- * Silo event-driven GPU subtitle burn-in filter for CUDA frames.
+ * Prairie event-driven GPU subtitle burn-in filter for CUDA frames.
  *
  * Renders ASS/SSA/SRT subtitles with libass and composites only changed
  * dirty-rect alpha bitmaps directly onto CUDA NV12/P010/YUV420P surfaces:
@@ -16,7 +16,7 @@
  *   Copyright (c) 2011 Baptiste Coudurier
  *   Copyright (c) 2011 Stefano Sabatini
  *   Copyright (c) 2012 Clément Bœsch
- * Modified for silo-ffmpeg in 2026.
+ * Modified for prairie-ffmpeg in 2026.
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
@@ -48,23 +48,23 @@
 #include "video.h"
 
 #include "cuda/load_helper.h"
-#include "silo_sub_lavf.h"
+#include "prairie_sub_lavf.h"
 
-extern const unsigned char ff_silo_subtitles_ptx_data[];
-extern const unsigned int  ff_silo_subtitles_ptx_len;
+extern const unsigned char ff_prairie_subtitles_ptx_data[];
+extern const unsigned int  ff_prairie_subtitles_ptx_len;
 
 #define CHECK_CU(x) FF_CUDA_CHECK_DL(ctx, s->hwctx->internal->cuda_dl, x)
 
-#define SILO_SUB_RING_SLOTS 4
-#define SILO_SUB_TILE_SHIFT 5 /* 32x32 pixel tiles */
-#define SILO_SUB_TILE_SIZE  (1 << SILO_SUB_TILE_SHIFT)
-#define SILO_SUB_ALIGN16(n) (((size_t)(n) + 15u) & ~(size_t)15u)
-#define SILO_SUB_MAX_RECTS       (1u << 20)
-#define SILO_SUB_MAX_TILE_IDS    (16u * 1024u * 1024u)
-#define SILO_SUB_MAX_ATLAS_BYTES (256u * 1024u * 1024u)
+#define PRAIRIE_SUB_RING_SLOTS 4
+#define PRAIRIE_SUB_TILE_SHIFT 5 /* 32x32 pixel tiles */
+#define PRAIRIE_SUB_TILE_SIZE  (1 << PRAIRIE_SUB_TILE_SHIFT)
+#define PRAIRIE_SUB_ALIGN16(n) (((size_t)(n) + 15u) & ~(size_t)15u)
+#define PRAIRIE_SUB_MAX_RECTS       (1u << 20)
+#define PRAIRIE_SUB_MAX_TILE_IDS    (16u * 1024u * 1024u)
+#define PRAIRIE_SUB_MAX_ATLAS_BYTES (256u * 1024u * 1024u)
 
-/* Must match cuda/silo_subtitles.cu byte-for-byte */
-typedef struct SiloSubRect {
+/* Must match cuda/prairie_subtitles.cu byte-for-byte */
+typedef struct PrairieSubRect {
     int dst_x;
     int dst_y;
     int w;
@@ -74,17 +74,17 @@ typedef struct SiloSubRect {
     float cb_col;
     float cr_col;
     float alpha_scale;
-} SiloSubRect;
+} PrairieSubRect;
 
-typedef struct SiloSubTile {
+typedef struct PrairieSubTile {
     uint16_t tx;
     uint16_t ty;
     uint32_t start;
     uint32_t count;
     uint32_t pad;
-} SiloSubTile;
+} PrairieSubTile;
 
-typedef struct SiloSubRingSlot {
+typedef struct PrairieSubRingSlot {
     uint8_t    *h_buf;    /* Pinned host staging buffer */
     CUdeviceptr d_buf;    /* Matching GPU device buffer */
     size_t      capacity;
@@ -97,9 +97,9 @@ typedef struct SiloSubRingSlot {
     size_t      off_ids;
     size_t      off_atlas;
     uint32_t    num_active_tiles;
-} SiloSubRingSlot;
+} PrairieSubRingSlot;
 
-typedef struct SiloSubtitlesCUDAContext {
+typedef struct PrairieSubtitlesCUDAContext {
     const AVClass *class;
 
     /* Options */
@@ -133,12 +133,12 @@ typedef struct SiloSubtitlesCUDAContext {
     CUstream             cu_stream;
 
     /* 4-slot async ring buffer for changed subtitle bitmaps */
-    SiloSubRingSlot slots[SILO_SUB_RING_SLOTS];
+    PrairieSubRingSlot slots[PRAIRIE_SUB_RING_SLOTS];
     int             cur_slot;
     int             has_active_subs;
     enum AVColorSpace last_colorspace;
     enum AVColorRange last_color_range;
-} SiloSubtitlesCUDAContext;
+} PrairieSubtitlesCUDAContext;
 
 static const int ass_log_level_map[] = {
     [0] = AV_LOG_FATAL,
@@ -151,7 +151,7 @@ static const int ass_log_level_map[] = {
     [7] = AV_LOG_DEBUG,
 };
 
-static void silo_ass_log_cb(int ass_level, const char *fmt, va_list args, void *ctx)
+static void prairie_ass_log_cb(int ass_level, const char *fmt, va_list args, void *ctx)
 {
     int clipped = av_clip(ass_level, 0, FF_ARRAY_ELEMS(ass_log_level_map) - 1);
     av_vlog(ctx, ass_log_level_map[clipped], fmt, args);
@@ -222,12 +222,12 @@ static void compute_subtitle_ycbcr(uint32_t ass_color,
 
 /* ---- CUDA Filter Lifecycle ---- */
 
-static av_cold int silo_subtitles_cuda_init(AVFilterContext *ctx)
+static av_cold int prairie_subtitles_cuda_init(AVFilterContext *ctx)
 {
-    SiloSubtitlesCUDAContext *s = ctx->priv;
+    PrairieSubtitlesCUDAContext *s = ctx->priv;
 
     if (!s->filename || !s->filename[0]) {
-        av_log(ctx, AV_LOG_ERROR, "silo_subtitles_cuda requires a 'filename' option.\n");
+        av_log(ctx, AV_LOG_ERROR, "prairie_subtitles_cuda requires a 'filename' option.\n");
         return AVERROR(EINVAL);
     }
 
@@ -236,7 +236,7 @@ static av_cold int silo_subtitles_cuda_init(AVFilterContext *ctx)
         av_log(ctx, AV_LOG_ERROR, "Could not initialize libass library.\n");
         return AVERROR(ENOMEM);
     }
-    ass_set_message_cb(s->library, silo_ass_log_cb, ctx);
+    ass_set_message_cb(s->library, prairie_ass_log_cb, ctx);
     ass_set_fonts_dir(s->library, s->fontsdir);
     ass_set_extract_fonts(s->library, 1);
 
@@ -246,21 +246,21 @@ static av_cold int silo_subtitles_cuda_init(AVFilterContext *ctx)
         return AVERROR(ENOMEM);
     }
 
-    return silo_sub_load_track_lavf(ctx, s->library, s->renderer,
+    return prairie_sub_load_track_lavf(ctx, s->library, s->renderer,
                                     s->filename, s->stream_index,
                                     s->charenc, s->force_style, &s->track);
 }
 
-static av_cold void silo_subtitles_cuda_uninit(AVFilterContext *ctx)
+static av_cold void prairie_subtitles_cuda_uninit(AVFilterContext *ctx)
 {
-    SiloSubtitlesCUDAContext *s = ctx->priv;
+    PrairieSubtitlesCUDAContext *s = ctx->priv;
 
     if (s->hwctx) {
         CudaFunctions *cu = s->hwctx->internal->cuda_dl;
         CUcontext dummy;
 
         if (CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx)) >= 0) {
-            for (int i = 0; i < SILO_SUB_RING_SLOTS; i++) {
+            for (int i = 0; i < PRAIRIE_SUB_RING_SLOTS; i++) {
                 if (s->slots[i].done_ev) {
                     if (s->slots[i].ev_recorded)
                         cu->cuEventSynchronize(s->slots[i].done_ev);
@@ -303,13 +303,13 @@ static av_cold void silo_subtitles_cuda_uninit(AVFilterContext *ctx)
     }
 }
 
-static int silo_subtitles_cuda_config_output(AVFilterLink *outlink)
+static int prairie_subtitles_cuda_config_output(AVFilterLink *outlink)
 {
     AVFilterContext *ctx = outlink->src;
     AVFilterLink *inlink = ctx->inputs[0];
     FilterLink *inl = ff_filter_link(inlink);
     FilterLink *outl = ff_filter_link(outlink);
-    SiloSubtitlesCUDAContext *s = ctx->priv;
+    PrairieSubtitlesCUDAContext *s = ctx->priv;
     AVHWFramesContext *in_frames_ctx;
     CudaFunctions *cu;
     CUcontext dummy;
@@ -317,31 +317,31 @@ static int silo_subtitles_cuda_config_output(AVFilterLink *outlink)
     int err;
 
     if (!inl->hw_frames_ctx) {
-        av_log(ctx, AV_LOG_ERROR, "silo_subtitles_cuda requires a CUDA hardware frames context.\n");
+        av_log(ctx, AV_LOG_ERROR, "prairie_subtitles_cuda requires a CUDA hardware frames context.\n");
         return AVERROR(EINVAL);
     }
 
     in_frames_ctx = (AVHWFramesContext *)inl->hw_frames_ctx->data;
     if (in_frames_ctx->format != AV_PIX_FMT_CUDA) {
-        av_log(ctx, AV_LOG_ERROR, "silo_subtitles_cuda requires AV_PIX_FMT_CUDA input.\n");
+        av_log(ctx, AV_LOG_ERROR, "prairie_subtitles_cuda requires AV_PIX_FMT_CUDA input.\n");
         return AVERROR(EINVAL);
     }
 
     s->sw_fmt = in_frames_ctx->sw_format;
     switch (s->sw_fmt) {
-    case AV_PIX_FMT_NV12:    kernel_name = "silo_sub_blend_nv12";    break;
-    case AV_PIX_FMT_P010:    kernel_name = "silo_sub_blend_p010";    break;
-    case AV_PIX_FMT_YUV420P: kernel_name = "silo_sub_blend_yuv420p"; break;
+    case AV_PIX_FMT_NV12:    kernel_name = "prairie_sub_blend_nv12";    break;
+    case AV_PIX_FMT_P010:    kernel_name = "prairie_sub_blend_p010";    break;
+    case AV_PIX_FMT_YUV420P: kernel_name = "prairie_sub_blend_yuv420p"; break;
     default:
-        av_log(ctx, AV_LOG_ERROR, "Unsupported CUDA sw format for silo_subtitles_cuda: %s\n",
+        av_log(ctx, AV_LOG_ERROR, "Unsupported CUDA sw format for prairie_subtitles_cuda: %s\n",
                av_get_pix_fmt_name(s->sw_fmt));
         return AVERROR(ENOSYS);
     }
 
     s->width  = inlink->w;
     s->height = inlink->h;
-    s->ntx    = (s->width  + SILO_SUB_TILE_SIZE - 1) >> SILO_SUB_TILE_SHIFT;
-    s->nty    = (s->height + SILO_SUB_TILE_SIZE - 1) >> SILO_SUB_TILE_SHIFT;
+    s->ntx    = (s->width  + PRAIRIE_SUB_TILE_SIZE - 1) >> PRAIRIE_SUB_TILE_SHIFT;
+    s->nty    = (s->height + PRAIRIE_SUB_TILE_SIZE - 1) >> PRAIRIE_SUB_TILE_SHIFT;
 
     av_freep(&s->tile_counts);
     av_freep(&s->tile_write_pos);
@@ -378,7 +378,7 @@ static int silo_subtitles_cuda_config_output(AVFilterLink *outlink)
 
     if (!s->cu_module) {
         err = ff_cuda_load_module(ctx, s->hwctx, &s->cu_module,
-                                  ff_silo_subtitles_ptx_data, ff_silo_subtitles_ptx_len);
+                                  ff_prairie_subtitles_ptx_data, ff_prairie_subtitles_ptx_len);
         if (err < 0)
             goto fail_cu;
     }
@@ -387,7 +387,7 @@ static int silo_subtitles_cuda_config_output(AVFilterLink *outlink)
     if (err < 0)
         goto fail_cu;
 
-    for (int i = 0; i < SILO_SUB_RING_SLOTS; i++) {
+    for (int i = 0; i < PRAIRIE_SUB_RING_SLOTS; i++) {
         if (!s->slots[i].done_ev) {
             err = CHECK_CU(cu->cuEventCreate(&s->slots[i].done_ev, CU_EVENT_DISABLE_TIMING));
             if (err < 0)
@@ -418,9 +418,9 @@ fail_cu:
     return err;
 }
 
-static int ensure_slot_capacity(AVFilterContext *ctx, SiloSubRingSlot *slot, size_t needed)
+static int ensure_slot_capacity(AVFilterContext *ctx, PrairieSubRingSlot *slot, size_t needed)
 {
-    SiloSubtitlesCUDAContext *s = ctx->priv;
+    PrairieSubtitlesCUDAContext *s = ctx->priv;
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
     int err;
 
@@ -471,7 +471,7 @@ static int ensure_slot_capacity(AVFilterContext *ctx, SiloSubRingSlot *slot, siz
  */
 static int upload_ass_images(AVFilterContext *ctx, const AVFrame *frame, const ASS_Image *head)
 {
-    SiloSubtitlesCUDAContext *s = ctx->priv;
+    PrairieSubtitlesCUDAContext *s = ctx->priv;
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
     const int W = s->width;
     const int H = s->height;
@@ -480,8 +480,8 @@ static int upload_ass_images(AVFilterContext *ctx, const AVFrame *frame, const A
     const int ntiles_total = ntx * nty;
     const int is_10bit = (s->sw_fmt == AV_PIX_FMT_P010);
 
-    enum AVColorSpace csp = silo_sub_resolve_colorspace(s->track->YCbCrMatrix, frame->colorspace);
-    enum AVColorRange rng = silo_sub_resolve_range(s->track->YCbCrMatrix, frame->color_range);
+    enum AVColorSpace csp = prairie_sub_resolve_colorspace(s->track->YCbCrMatrix, frame->colorspace);
+    enum AVColorRange rng = prairie_sub_resolve_range(s->track->YCbCrMatrix, frame->color_range);
 
     /* Pass 1: count valid clipped rects, atlas bytes, and tile overlaps (overflow-checked) */
     uint32_t num_rects = 0;
@@ -500,24 +500,24 @@ static int upload_ass_images(AVFilterContext *ctx, const AVFrame *frame, const A
         if (x1 <= x0 || y1 <= y0)
             continue;
 
-        if (num_rects >= SILO_SUB_MAX_RECTS) {
+        if (num_rects >= PRAIRIE_SUB_MAX_RECTS) {
             av_log(ctx, AV_LOG_ERROR, "Subtitle rect count exceeds safety limit (%u)\n",
-                   SILO_SUB_MAX_RECTS);
+                   PRAIRIE_SUB_MAX_RECTS);
             return AVERROR(ENOMEM);
         }
         uint64_t area = (uint64_t)(x1 - x0) * (uint64_t)(y1 - y0);
-        if (area > SILO_SUB_MAX_ATLAS_BYTES - atlas_bytes_u64) {
+        if (area > PRAIRIE_SUB_MAX_ATLAS_BYTES - atlas_bytes_u64) {
             av_log(ctx, AV_LOG_ERROR, "Subtitle alpha atlas exceeds safety limit (%u bytes)\n",
-                   SILO_SUB_MAX_ATLAS_BYTES);
+                   PRAIRIE_SUB_MAX_ATLAS_BYTES);
             return AVERROR(ENOMEM);
         }
         num_rects++;
         atlas_bytes_u64 += area;
 
-        int tx0 = x0 >> SILO_SUB_TILE_SHIFT;
-        int tx1 = (x1 - 1) >> SILO_SUB_TILE_SHIFT;
-        int ty0 = y0 >> SILO_SUB_TILE_SHIFT;
-        int ty1 = (y1 - 1) >> SILO_SUB_TILE_SHIFT;
+        int tx0 = x0 >> PRAIRIE_SUB_TILE_SHIFT;
+        int tx1 = (x1 - 1) >> PRAIRIE_SUB_TILE_SHIFT;
+        int ty0 = y0 >> PRAIRIE_SUB_TILE_SHIFT;
+        int ty1 = (y1 - 1) >> PRAIRIE_SUB_TILE_SHIFT;
         for (int ty = ty0; ty <= ty1; ty++) {
             uint32_t *row = s->tile_counts + ty * ntx;
             for (int tx = tx0; tx <= tx1; tx++)
@@ -539,9 +539,9 @@ static int upload_ass_images(AVFilterContext *ctx, const AVFrame *frame, const A
         if (s->tile_counts[t] > 0) {
             num_active_tiles++;
             total_tile_ids_u64 += s->tile_counts[t];
-            if (total_tile_ids_u64 > SILO_SUB_MAX_TILE_IDS) {
+            if (total_tile_ids_u64 > PRAIRIE_SUB_MAX_TILE_IDS) {
                 av_log(ctx, AV_LOG_ERROR, "Subtitle tile index count exceeds safety limit (%u)\n",
-                       SILO_SUB_MAX_TILE_IDS);
+                       PRAIRIE_SUB_MAX_TILE_IDS);
                 return AVERROR(ENOMEM);
             }
         }
@@ -549,8 +549,8 @@ static int upload_ass_images(AVFilterContext *ctx, const AVFrame *frame, const A
     uint32_t total_tile_ids = (uint32_t)total_tile_ids_u64;
 
     /* Advance ring slot and wait if GPU is still reading it */
-    int next_slot = (s->cur_slot + 1) % SILO_SUB_RING_SLOTS;
-    SiloSubRingSlot *slot = &s->slots[next_slot];
+    int next_slot = (s->cur_slot + 1) % PRAIRIE_SUB_RING_SLOTS;
+    PrairieSubRingSlot *slot = &s->slots[next_slot];
     if (slot->ev_recorded) {
         int err = CHECK_CU(cu->cuEventSynchronize(slot->done_ev));
         if (err < 0)
@@ -560,17 +560,17 @@ static int upload_ass_images(AVFilterContext *ctx, const AVFrame *frame, const A
 
     /* Compute 16-byte-aligned packed layout in single staging buffer */
     size_t off_rects = 0;
-    size_t off_tiles = SILO_SUB_ALIGN16(off_rects + (size_t)num_rects * sizeof(SiloSubRect));
-    size_t off_ids   = SILO_SUB_ALIGN16(off_tiles + (size_t)num_active_tiles * sizeof(SiloSubTile));
-    size_t off_atlas = SILO_SUB_ALIGN16(off_ids   + (size_t)total_tile_ids * sizeof(uint32_t));
-    size_t total_bytes = SILO_SUB_ALIGN16(off_atlas + atlas_bytes);
+    size_t off_tiles = PRAIRIE_SUB_ALIGN16(off_rects + (size_t)num_rects * sizeof(PrairieSubRect));
+    size_t off_ids   = PRAIRIE_SUB_ALIGN16(off_tiles + (size_t)num_active_tiles * sizeof(PrairieSubTile));
+    size_t off_atlas = PRAIRIE_SUB_ALIGN16(off_ids   + (size_t)total_tile_ids * sizeof(uint32_t));
+    size_t total_bytes = PRAIRIE_SUB_ALIGN16(off_atlas + atlas_bytes);
 
     int err = ensure_slot_capacity(ctx, slot, total_bytes);
     if (err < 0)
         return err;
 
-    SiloSubRect *h_rects = (SiloSubRect *)(slot->h_buf + off_rects);
-    SiloSubTile *h_tiles = (SiloSubTile *)(slot->h_buf + off_tiles);
+    PrairieSubRect *h_rects = (PrairieSubRect *)(slot->h_buf + off_rects);
+    PrairieSubTile *h_tiles = (PrairieSubTile *)(slot->h_buf + off_tiles);
     uint32_t    *h_ids   = (uint32_t    *)(slot->h_buf + off_ids);
     uint8_t     *h_atlas = (uint8_t     *)(slot->h_buf + off_atlas);
 
@@ -614,7 +614,7 @@ static int upload_ass_images(AVFilterContext *ctx, const AVFrame *frame, const A
         int src_x = x0 - img->dst_x;
         int src_y = y0 - img->dst_y;
 
-        SiloSubRect *r = &h_rects[rect_idx];
+        PrairieSubRect *r = &h_rects[rect_idx];
         r->dst_x        = x0;
         r->dst_y        = y0;
         r->w            = cw;
@@ -638,10 +638,10 @@ static int upload_ass_images(AVFilterContext *ctx, const AVFrame *frame, const A
         }
         atlas_off += (uint32_t)((size_t)cw * (size_t)ch);
 
-        int tx0 = x0 >> SILO_SUB_TILE_SHIFT;
-        int tx1 = (x1 - 1) >> SILO_SUB_TILE_SHIFT;
-        int ty0 = y0 >> SILO_SUB_TILE_SHIFT;
-        int ty1 = (y1 - 1) >> SILO_SUB_TILE_SHIFT;
+        int tx0 = x0 >> PRAIRIE_SUB_TILE_SHIFT;
+        int tx1 = (x1 - 1) >> PRAIRIE_SUB_TILE_SHIFT;
+        int ty0 = y0 >> PRAIRIE_SUB_TILE_SHIFT;
+        int ty1 = (y1 - 1) >> PRAIRIE_SUB_TILE_SHIFT;
         for (int ty = ty0; ty <= ty1; ty++) {
             uint32_t *wpos = s->tile_write_pos + ty * ntx;
             for (int tx = tx0; tx <= tx1; tx++)
@@ -670,7 +670,7 @@ static int upload_ass_images(AVFilterContext *ctx, const AVFrame *frame, const A
 
 static int copy_cuda_frame_async(AVFilterContext *ctx, AVFrame *dst, const AVFrame *src)
 {
-    SiloSubtitlesCUDAContext *s = ctx->priv;
+    PrairieSubtitlesCUDAContext *s = ctx->priv;
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
     int is_10bit = (s->sw_fmt == AV_PIX_FMT_P010);
     int bpp = is_10bit ? 2 : 1;
@@ -722,11 +722,11 @@ static int copy_cuda_frame_async(AVFilterContext *ctx, AVFrame *dst, const AVFra
     return 0;
 }
 
-static int silo_subtitles_cuda_filter_frame(AVFilterLink *inlink, AVFrame *in)
+static int prairie_subtitles_cuda_filter_frame(AVFilterLink *inlink, AVFrame *in)
 {
     AVFilterContext *ctx = inlink->dst;
     AVFilterLink *outlink = ctx->outputs[0];
-    SiloSubtitlesCUDAContext *s = ctx->priv;
+    PrairieSubtitlesCUDAContext *s = ctx->priv;
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
     CUcontext dummy;
     AVFrame *target = in;
@@ -789,7 +789,7 @@ static int silo_subtitles_cuda_filter_frame(AVFilterLink *inlink, AVFrame *in)
 
     /* Launch active-tile CUDA compositing kernel (zero empty tiles) */
     {
-        SiloSubRingSlot *slot = &s->slots[s->cur_slot];
+        PrairieSubRingSlot *slot = &s->slots[s->cur_slot];
         CUdeviceptr d_y     = (CUdeviceptr)target->data[0];
         CUdeviceptr d_u     = (CUdeviceptr)target->data[1];
         CUdeviceptr d_v     = (CUdeviceptr)target->data[2];
@@ -840,10 +840,10 @@ fail:
     return err;
 }
 
-#define OFFSET(x) offsetof(SiloSubtitlesCUDAContext, x)
+#define OFFSET(x) offsetof(PrairieSubtitlesCUDAContext, x)
 #define FLAGS (AV_OPT_FLAG_FILTERING_PARAM | AV_OPT_FLAG_VIDEO_PARAM)
 
-static const AVOption silo_subtitles_cuda_options[] = {
+static const AVOption prairie_subtitles_cuda_options[] = {
     { "filename",      "Set subtitle file or media container path", OFFSET(filename),     AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
     { "f",             "Set subtitle file or media container path", OFFSET(filename),     AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
     { "fontsdir",      "Directory containing additional fonts",     OFFSET(fontsdir),     AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
@@ -860,33 +860,33 @@ static const AVOption silo_subtitles_cuda_options[] = {
     { NULL }
 };
 
-AVFILTER_DEFINE_CLASS(silo_subtitles_cuda);
+AVFILTER_DEFINE_CLASS(prairie_subtitles_cuda);
 
-static const AVFilterPad silo_subtitles_cuda_inputs[] = {
+static const AVFilterPad prairie_subtitles_cuda_inputs[] = {
     {
         .name         = "default",
         .type         = AVMEDIA_TYPE_VIDEO,
-        .filter_frame = &silo_subtitles_cuda_filter_frame,
+        .filter_frame = &prairie_subtitles_cuda_filter_frame,
     },
 };
 
-static const AVFilterPad silo_subtitles_cuda_outputs[] = {
+static const AVFilterPad prairie_subtitles_cuda_outputs[] = {
     {
         .name         = "default",
         .type         = AVMEDIA_TYPE_VIDEO,
-        .config_props = &silo_subtitles_cuda_config_output,
+        .config_props = &prairie_subtitles_cuda_config_output,
     },
 };
 
-const FFFilter ff_vf_silo_subtitles_cuda = {
-    .p.name         = "silo_subtitles_cuda",
-    .p.description  = NULL_IF_CONFIG_SMALL("Silo event-driven GPU subtitle burn-in for CUDA frames."),
-    .priv_size      = sizeof(SiloSubtitlesCUDAContext),
-    .p.priv_class   = &silo_subtitles_cuda_class,
-    .init           = &silo_subtitles_cuda_init,
-    .uninit         = &silo_subtitles_cuda_uninit,
-    FILTER_INPUTS(silo_subtitles_cuda_inputs),
-    FILTER_OUTPUTS(silo_subtitles_cuda_outputs),
+const FFFilter ff_vf_prairie_subtitles_cuda = {
+    .p.name         = "prairie_subtitles_cuda",
+    .p.description  = NULL_IF_CONFIG_SMALL("Prairie event-driven GPU subtitle burn-in for CUDA frames."),
+    .priv_size      = sizeof(PrairieSubtitlesCUDAContext),
+    .p.priv_class   = &prairie_subtitles_cuda_class,
+    .init           = &prairie_subtitles_cuda_init,
+    .uninit         = &prairie_subtitles_cuda_uninit,
+    FILTER_INPUTS(prairie_subtitles_cuda_inputs),
+    FILTER_OUTPUTS(prairie_subtitles_cuda_outputs),
     FILTER_SINGLE_PIXFMT(AV_PIX_FMT_CUDA),
     .flags_internal = FF_FILTER_FLAG_HWFRAME_AWARE,
 };

@@ -1,5 +1,5 @@
 /*
- * Silo zero-copy VideoToolbox (IOSurface) Apple Silicon Metal SDR scaler.
+ * Prairie zero-copy VideoToolbox (IOSurface) Apple Silicon Metal SDR scaler.
  *
  * Implements high-quality separable 2-pass polyphase resampling (Lanczos3,
  * Lanczos2, Spline36, Catmull-Rom, Mitchell-Netravali, Bicubic, Bilinear)
@@ -16,14 +16,14 @@
 
 using namespace metal;
 
-struct SiloAxisRow {
+struct PrairieAxisRow {
     int   start;
     uint  count;
     int   near0;
     int   near1;
 };
 
-struct SiloScalePassParams {
+struct PrairieScalePassParams {
     uint  out_w;
     uint  out_h;
     uint  stride;       /* float weights stride per output coordinate */
@@ -34,7 +34,7 @@ struct SiloScalePassParams {
     uint  src_y_off;    /* source row offset for H-pass active crop rectangle */
 };
 
-struct SiloCopyParams {
+struct PrairieCopyParams {
     uint  w;
     uint  h;
     float scale;        /* in_bit_scale * out_bit_scale */
@@ -77,17 +77,17 @@ static inline float bayer_val(uint x, uint y)
  * Pass 1A: Horizontal luma resampling (in_y -> tmp_y R16Float).
  * Grid: (out_w, in_h)
  */
-kernel void silo_scale_h_y(texture2d<float, access::read>  in_y    [[texture(0)]],
+kernel void prairie_scale_h_y(texture2d<float, access::read>  in_y    [[texture(0)]],
                            texture2d<float, access::write> tmp_y   [[texture(1)]],
-                           constant SiloAxisRow *rows              [[buffer(0)]],
+                           constant PrairieAxisRow *rows              [[buffer(0)]],
                            constant float *weights                 [[buffer(1)]],
-                           constant SiloScalePassParams &p         [[buffer(2)]],
+                           constant PrairieScalePassParams &p         [[buffer(2)]],
                            uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= p.out_w || gid.y >= p.out_h)
         return;
 
-    SiloAxisRow row = rows[gid.x];
+    PrairieAxisRow row = rows[gid.x];
     constant float *w = weights + gid.x * p.stride;
     int sx = row.start;
     uint n = row.count;
@@ -114,17 +114,17 @@ kernel void silo_scale_h_y(texture2d<float, access::read>  in_y    [[texture(0)]
  * Pass 2A: Vertical luma resampling (tmp_y -> out_y R8Unorm/R16Unorm).
  * Grid: (out_w, out_h)
  */
-kernel void silo_scale_v_y(texture2d<float, access::read>  tmp_y   [[texture(0)]],
+kernel void prairie_scale_v_y(texture2d<float, access::read>  tmp_y   [[texture(0)]],
                            texture2d<float, access::write> out_y   [[texture(1)]],
-                           constant SiloAxisRow *rows              [[buffer(0)]],
+                           constant PrairieAxisRow *rows              [[buffer(0)]],
                            constant float *weights                 [[buffer(1)]],
-                           constant SiloScalePassParams &p         [[buffer(2)]],
+                           constant PrairieScalePassParams &p         [[buffer(2)]],
                            uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= p.out_w || gid.y >= p.out_h)
         return;
 
-    SiloAxisRow row = rows[gid.y];
+    PrairieAxisRow row = rows[gid.y];
     constant float *w = weights + gid.y * p.stride;
     int sy = row.start;
     uint n = row.count;
@@ -155,17 +155,17 @@ kernel void silo_scale_v_y(texture2d<float, access::read>  tmp_y   [[texture(0)]
  * Pass 1B: Horizontal chroma resampling (in_uv -> tmp_uv RG16Float/RG32Float).
  * Grid: (out_cw, in_ch)
  */
-kernel void silo_scale_h_uv(texture2d<float, access::read>  in_uv   [[texture(0)]],
+kernel void prairie_scale_h_uv(texture2d<float, access::read>  in_uv   [[texture(0)]],
                             texture2d<float, access::write> tmp_uv  [[texture(1)]],
-                            constant SiloAxisRow *rows              [[buffer(0)]],
+                            constant PrairieAxisRow *rows              [[buffer(0)]],
                             constant float *weights                 [[buffer(1)]],
-                            constant SiloScalePassParams &p         [[buffer(2)]],
+                            constant PrairieScalePassParams &p         [[buffer(2)]],
                             uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= p.out_w || gid.y >= p.out_h)
         return;
 
-    SiloAxisRow row = rows[gid.x];
+    PrairieAxisRow row = rows[gid.x];
     constant float *w = weights + gid.x * p.stride;
     int sx = row.start;
     uint n = row.count;
@@ -192,17 +192,17 @@ kernel void silo_scale_h_uv(texture2d<float, access::read>  in_uv   [[texture(0)
  * Pass 2B: Vertical chroma resampling (tmp_uv -> out_uv RG8Unorm/RG16Unorm).
  * Grid: (out_cw, out_ch)
  */
-kernel void silo_scale_v_uv(texture2d<float, access::read>  tmp_uv  [[texture(0)]],
+kernel void prairie_scale_v_uv(texture2d<float, access::read>  tmp_uv  [[texture(0)]],
                             texture2d<float, access::write> out_uv  [[texture(1)]],
-                            constant SiloAxisRow *rows              [[buffer(0)]],
+                            constant PrairieAxisRow *rows              [[buffer(0)]],
                             constant float *weights                 [[buffer(1)]],
-                            constant SiloScalePassParams &p         [[buffer(2)]],
+                            constant PrairieScalePassParams &p         [[buffer(2)]],
                             uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= p.out_w || gid.y >= p.out_h)
         return;
 
-    SiloAxisRow row = rows[gid.y];
+    PrairieAxisRow row = rows[gid.y];
     constant float *w = weights + gid.y * p.stride;
     int sy = row.start;
     uint n = row.count;
@@ -234,11 +234,11 @@ kernel void silo_scale_v_uv(texture2d<float, access::read>  tmp_uv  [[texture(0)
  * Single-pass 1:1 format convert (e.g. P010 <-> NV12) without scaling.
  * Grid: (w / 2, h / 2)
  */
-kernel void silo_scale_convert_1to1(texture2d<float, access::read>  in_y   [[texture(0)]],
+kernel void prairie_scale_convert_1to1(texture2d<float, access::read>  in_y   [[texture(0)]],
                                     texture2d<float, access::read>  in_uv  [[texture(1)]],
                                     texture2d<float, access::write> out_y  [[texture(2)]],
                                     texture2d<float, access::write> out_uv [[texture(3)]],
-                                    constant SiloCopyParams &p             [[buffer(0)]],
+                                    constant PrairieCopyParams &p             [[buffer(0)]],
                                     uint2 gid [[thread_position_in_grid]])
 {
     uint cw = p.w >> 1;
