@@ -1,5 +1,5 @@
 /*
- * Silo event-driven libass dirty-rect GPU subtitle burn-in filter for
+ * Prairie event-driven libass dirty-rect GPU subtitle burn-in filter for
  * Apple Silicon VideoToolbox (IOSurface) NV12 / P010 frames.
  *
  * Fast paths:
@@ -17,7 +17,7 @@
  *   Copyright (c) 2011 Baptiste Coudurier
  *   Copyright (c) 2011 Stefano Sabatini
  *   Copyright (c) 2012 Clément Bœsch
- * Modified for silo-ffmpeg in 2026.
+ * Modified for prairie-ffmpeg in 2026.
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
@@ -42,15 +42,15 @@
 #include "filters.h"
 #include "formats.h"
 #include "metal/utils.h"
-#include "silo_sub_lavf.h"
+#include "prairie_sub_lavf.h"
 #include "video.h"
 
-extern char ff_vf_silo_subtitles_vt_metallib_data[];
-extern unsigned int ff_vf_silo_subtitles_vt_metallib_len;
+extern char ff_vf_prairie_subtitles_vt_metallib_data[];
+extern unsigned int ff_vf_prairie_subtitles_vt_metallib_len;
 
-#define SILO_SUB_MAX_RECTS       (1u << 20)
-#define SILO_SUB_MAX_TILE_IDS    (16u * 1024u * 1024u)
-#define SILO_SUB_MAX_ATLAS_BYTES (256u * 1024u * 1024u)
+#define PRAIRIE_SUB_MAX_RECTS       (1u << 20)
+#define PRAIRIE_SUB_MAX_TILE_IDS    (16u * 1024u * 1024u)
+#define PRAIRIE_SUB_MAX_ATLAS_BYTES (256u * 1024u * 1024u)
 
 /* libass color format is RRGGBBTT where TT is transparency (0=opaque, 255=transparent) */
 #define SUB_AR(c) (((c) >> 24) & 0xFFu)
@@ -58,7 +58,7 @@ extern unsigned int ff_vf_silo_subtitles_vt_metallib_len;
 #define SUB_AB(c) (((c) >>  8) & 0xFFu)
 #define SUB_AA(c) ((0xFFu - ((c) & 0xFFu)) & 0xFFu)
 
-typedef struct SiloSubRect {
+typedef struct PrairieSubRect {
     uint32_t dst_x;
     uint32_t dst_y;
     uint32_t w;
@@ -69,23 +69,23 @@ typedef struct SiloSubRect {
     float    cr;
     float    a_scale;
     uint32_t _pad;
-} SiloSubRect;
+} PrairieSubRect;
 
-typedef struct SiloSubTile {
+typedef struct PrairieSubTile {
     uint16_t tx;
     uint16_t ty;
     uint32_t list_offset;
     uint32_t list_count;
-} SiloSubTile;
+} PrairieSubTile;
 
-typedef struct SiloSubParams {
+typedef struct PrairieSubParams {
     uint32_t frame_w;
     uint32_t frame_h;
     uint32_t num_tiles;
     uint32_t _pad;
-} SiloSubParams;
+} PrairieSubParams;
 
-typedef struct SiloSubtitlesVTContext {
+typedef struct PrairieSubtitlesVTContext {
     const AVClass *class;
 
     /* Options */
@@ -140,7 +140,7 @@ typedef struct SiloSubtitlesVTContext {
     size_t tile_buf_cap;
     id<MTLBuffer> tile_idx_buf;
     size_t tile_idx_buf_cap;
-} SiloSubtitlesVTContext;
+} PrairieSubtitlesVTContext;
 
 static const int ass_libavfilter_log_level_map[] = {
     [0] = AV_LOG_FATAL,
@@ -193,7 +193,7 @@ static int ensure_shared_buffer(id<MTLDevice> dev, id<MTLBuffer> *buf,
 
 static int init_metal(AVFilterContext *avctx)
 {
-    SiloSubtitlesVTContext *ctx = avctx->priv;
+    PrairieSubtitlesVTContext *ctx = avctx->priv;
     NSError *ns_err = nil;
     dispatch_data_t lib_data = nil;
     id<MTLFunction> fn_rw = nil;
@@ -218,14 +218,14 @@ static int init_metal(AVFilterContext *avctx)
      */
     ctx->supports_rw_tier2 = 0;
 
-    lib_data = dispatch_data_create(ff_vf_silo_subtitles_vt_metallib_data,
-                                    ff_vf_silo_subtitles_vt_metallib_len,
+    lib_data = dispatch_data_create(ff_vf_prairie_subtitles_vt_metallib_data,
+                                    ff_vf_prairie_subtitles_vt_metallib_len,
                                     nil, nil);
     ctx->mtl_library = [ctx->mtl_device newLibraryWithData:lib_data error:&ns_err];
     dispatch_release(lib_data);
     lib_data = nil;
     if (!ctx->mtl_library || ns_err) {
-        av_log(avctx, AV_LOG_ERROR, "Failed to load silo_subtitles_vt Metal library: %s\n",
+        av_log(avctx, AV_LOG_ERROR, "Failed to load prairie_subtitles_vt Metal library: %s\n",
                ns_err ? ns_err.description.UTF8String : "unknown");
         err = AVERROR_EXTERNAL;
         goto fail;
@@ -257,7 +257,7 @@ static int init_metal(AVFilterContext *avctx)
     }
 
     if (ctx->supports_rw_tier2) {
-        fn_rw = [ctx->mtl_library newFunctionWithName:@"silo_sub_blend_tiles_rw"];
+        fn_rw = [ctx->mtl_library newFunctionWithName:@"prairie_sub_blend_tiles_rw"];
         if (!fn_rw) {
             err = AVERROR_EXTERNAL;
             goto fail;
@@ -266,14 +266,14 @@ static int init_metal(AVFilterContext *avctx)
         [fn_rw release];
         fn_rw = nil;
         if (!ctx->pso_blend_rw || ns_err) {
-            av_log(avctx, AV_LOG_ERROR, "Failed to build silo_sub_blend_tiles_rw PSO: %s\n",
+            av_log(avctx, AV_LOG_ERROR, "Failed to build prairie_sub_blend_tiles_rw PSO: %s\n",
                    ns_err ? ns_err.description.UTF8String : "unknown");
             err = AVERROR_EXTERNAL;
             goto fail;
         }
     }
 
-    fn_ro = [ctx->mtl_library newFunctionWithName:@"silo_sub_blend_tiles_ro"];
+    fn_ro = [ctx->mtl_library newFunctionWithName:@"prairie_sub_blend_tiles_ro"];
     if (!fn_ro) {
         err = AVERROR_EXTERNAL;
         goto fail;
@@ -282,7 +282,7 @@ static int init_metal(AVFilterContext *avctx)
     [fn_ro release];
     fn_ro = nil;
     if (!ctx->pso_blend_ro || ns_err) {
-        av_log(avctx, AV_LOG_ERROR, "Failed to build silo_sub_blend_tiles_ro PSO: %s\n",
+        av_log(avctx, AV_LOG_ERROR, "Failed to build prairie_sub_blend_tiles_ro PSO: %s\n",
                ns_err ? ns_err.description.UTF8String : "unknown");
         err = AVERROR_EXTERNAL;
         goto fail;
@@ -297,9 +297,9 @@ fail:
     return err;
 }
 
-static av_cold int silo_subtitles_vt_init(AVFilterContext *avctx)
+static av_cold int prairie_subtitles_vt_init(AVFilterContext *avctx)
 {
-    SiloSubtitlesVTContext *ctx = avctx->priv;
+    PrairieSubtitlesVTContext *ctx = avctx->priv;
     int ret;
 
     if (!ctx->filename || !ctx->filename[0]) {
@@ -323,7 +323,7 @@ static av_cold int silo_subtitles_vt_init(AVFilterContext *avctx)
         return AVERROR(ENOMEM);
     }
 
-    ret = silo_sub_load_track_lavf(avctx, ctx->ass_library, ctx->ass_renderer,
+    ret = prairie_sub_load_track_lavf(avctx, ctx->ass_library, ctx->ass_renderer,
                                    ctx->filename, ctx->stream_index,
                                    ctx->charenc, ctx->force_style, &ctx->ass_track);
     if (ret < 0)
@@ -336,9 +336,9 @@ static av_cold int silo_subtitles_vt_init(AVFilterContext *avctx)
     return 0;
 }
 
-static av_cold void silo_subtitles_vt_uninit(AVFilterContext *avctx)
+static av_cold void prairie_subtitles_vt_uninit(AVFilterContext *avctx)
 {
-    SiloSubtitlesVTContext *ctx = avctx->priv;
+    PrairieSubtitlesVTContext *ctx = avctx->priv;
 
     av_freep(&ctx->tile_counts);
     av_freep(&ctx->tile_cursors);
@@ -377,15 +377,15 @@ static av_cold void silo_subtitles_vt_uninit(AVFilterContext *avctx)
     }
 }
 
-static int silo_subtitles_vt_config_input(AVFilterLink *inlink)
+static int prairie_subtitles_vt_config_input(AVFilterLink *inlink)
 {
     AVFilterContext *avctx = inlink->dst;
     FilterLink *inl = ff_filter_link(inlink);
-    SiloSubtitlesVTContext *ctx = avctx->priv;
+    PrairieSubtitlesVTContext *ctx = avctx->priv;
     AVHWFramesContext *fc;
 
     if (!inl->hw_frames_ctx) {
-        av_log(avctx, AV_LOG_ERROR, "silo_subtitles_vt requires VideoToolbox hardware frames\n");
+        av_log(avctx, AV_LOG_ERROR, "prairie_subtitles_vt requires VideoToolbox hardware frames\n");
         return AVERROR(EINVAL);
     }
 
@@ -429,7 +429,7 @@ static int silo_subtitles_vt_config_input(AVFilterLink *inlink)
     return 0;
 }
 
-static int silo_subtitles_vt_config_output(AVFilterLink *outlink)
+static int prairie_subtitles_vt_config_output(AVFilterLink *outlink)
 {
     AVFilterContext *avctx = outlink->src;
     AVFilterLink *inlink = avctx->inputs[0];
@@ -503,7 +503,7 @@ static void rgb_to_ycbcr_norm(uint8_t r8, uint8_t g8, uint8_t b8,
  * bin rects into active 16x16 tiles. Only runs when detect_change != 0!
  */
 static int rebuild_subtitle_gpu_data(AVFilterContext *avctx,
-                                     SiloSubtitlesVTContext *ctx,
+                                     PrairieSubtitlesVTContext *ctx,
                                      const ASS_Image *img_list,
                                      enum AVColorSpace spc,
                                      enum AVColorRange rng)
@@ -526,15 +526,15 @@ static int rebuild_subtitle_gpu_data(AVFilterContext *avctx,
         int y1 = FFMIN(img->dst_y + img->h, fh);
         if (x1 <= x0 || y1 <= y0)
             continue;
-        if (num_rects >= SILO_SUB_MAX_RECTS) {
+        if (num_rects >= PRAIRIE_SUB_MAX_RECTS) {
             av_log(avctx, AV_LOG_ERROR, "Subtitle rect count exceeds safety limit (%u)\n",
-                   SILO_SUB_MAX_RECTS);
+                   PRAIRIE_SUB_MAX_RECTS);
             return AVERROR(ENOMEM);
         }
         uint64_t area = (uint64_t)(x1 - x0) * (uint64_t)(y1 - y0);
-        if (area > SILO_SUB_MAX_ATLAS_BYTES - total_alpha_u64) {
+        if (area > PRAIRIE_SUB_MAX_ATLAS_BYTES - total_alpha_u64) {
             av_log(avctx, AV_LOG_ERROR, "Subtitle alpha atlas exceeds safety limit (%u bytes)\n",
-                   SILO_SUB_MAX_ATLAS_BYTES);
+                   PRAIRIE_SUB_MAX_ATLAS_BYTES);
             return AVERROR(ENOMEM);
         }
         num_rects++;
@@ -554,13 +554,13 @@ static int rebuild_subtitle_gpu_data(AVFilterContext *avctx,
 
     int err;
     if ((err = ensure_shared_buffer(ctx->mtl_device, &ctx->rect_buf, &ctx->rect_buf_cap,
-                                    (size_t)num_rects * sizeof(SiloSubRect))) < 0)
+                                    (size_t)num_rects * sizeof(PrairieSubRect))) < 0)
         return err;
     if ((err = ensure_shared_buffer(ctx->mtl_device, &ctx->alpha_buf, &ctx->alpha_buf_cap,
                                     total_alpha)) < 0)
         return err;
 
-    SiloSubRect *rects = (SiloSubRect *)ctx->rect_buf.contents;
+    PrairieSubRect *rects = (PrairieSubRect *)ctx->rect_buf.contents;
     uint8_t *alpha_dst = (uint8_t *)ctx->alpha_buf.contents;
 
     int min_tx = gw, max_tx = -1;
@@ -586,7 +586,7 @@ static int rebuild_subtitle_gpu_data(AVFilterContext *avctx,
         int sx0 = x0 - img->dst_x;
         int sy0 = y0 - img->dst_y;
 
-        SiloSubRect *r = &rects[ridx++];
+        PrairieSubRect *r = &rects[ridx++];
         r->dst_x        = (uint32_t)x0;
         r->dst_y        = (uint32_t)y0;
         r->w            = (uint32_t)cw;
@@ -649,9 +649,9 @@ static int rebuild_subtitle_gpu_data(AVFilterContext *avctx,
             if (row_cnt[tx] > 0) {
                 num_tiles++;
                 total_refs_u64 += row_cnt[tx];
-                if (total_refs_u64 > SILO_SUB_MAX_TILE_IDS) {
+                if (total_refs_u64 > PRAIRIE_SUB_MAX_TILE_IDS) {
                     av_log(avctx, AV_LOG_ERROR, "Subtitle tile index count exceeds safety limit (%u)\n",
-                           SILO_SUB_MAX_TILE_IDS);
+                           PRAIRIE_SUB_MAX_TILE_IDS);
                     return AVERROR(ENOMEM);
                 }
             }
@@ -660,13 +660,13 @@ static int rebuild_subtitle_gpu_data(AVFilterContext *avctx,
     uint32_t total_refs = (uint32_t)total_refs_u64;
 
     if ((err = ensure_shared_buffer(ctx->mtl_device, &ctx->tile_buf, &ctx->tile_buf_cap,
-                                    (size_t)num_tiles * sizeof(SiloSubTile))) < 0)
+                                    (size_t)num_tiles * sizeof(PrairieSubTile))) < 0)
         return err;
     if ((err = ensure_shared_buffer(ctx->mtl_device, &ctx->tile_idx_buf, &ctx->tile_idx_buf_cap,
                                     (size_t)total_refs * sizeof(uint32_t))) < 0)
         return err;
 
-    SiloSubTile *tiles = (SiloSubTile *)ctx->tile_buf.contents;
+    PrairieSubTile *tiles = (PrairieSubTile *)ctx->tile_buf.contents;
     uint32_t *tile_indices = (uint32_t *)ctx->tile_idx_buf.contents;
 
     /* Prefix sum into active tile list */
@@ -729,11 +729,11 @@ static CVMetalTextureRef wrap_plane(AVFilterContext *avctx,
     return tex;
 }
 
-static int silo_subtitles_vt_filter_frame(AVFilterLink *inlink, AVFrame *in)
+static int prairie_subtitles_vt_filter_frame(AVFilterLink *inlink, AVFrame *in)
 {
     AVFilterContext *avctx = inlink->dst;
     AVFilterLink *outlink = avctx->outputs[0];
-    SiloSubtitlesVTContext *ctx = avctx->priv;
+    PrairieSubtitlesVTContext *ctx = avctx->priv;
     int detect_change = 0;
     int64_t ts_ms = (in->pts != AV_NOPTS_VALUE)
         ? (int64_t)(in->pts * av_q2d(inlink->time_base) * 1000.0)
@@ -750,8 +750,8 @@ static int silo_subtitles_vt_filter_frame(AVFilterLink *inlink, AVFrame *in)
     }
 
     /* Fast Path 2 vs Changed Path */
-    enum AVColorSpace spc = silo_sub_resolve_colorspace(ctx->ass_track->YCbCrMatrix, in->colorspace);
-    enum AVColorRange rng = silo_sub_resolve_range(ctx->ass_track->YCbCrMatrix, in->color_range);
+    enum AVColorSpace spc = prairie_sub_resolve_colorspace(ctx->ass_track->YCbCrMatrix, in->colorspace);
+    enum AVColorRange rng = prairie_sub_resolve_range(ctx->ass_track->YCbCrMatrix, in->color_range);
     int cs_changed = !ctx->cached_valid ||
                      (spc != ctx->cached_colorspace) ||
                      (rng != ctx->cached_color_range);
@@ -814,7 +814,7 @@ static int silo_subtitles_vt_filter_frame(AVFilterLink *inlink, AVFrame *in)
         id<MTLTexture> in_y_tex   = in_place ? nil : CVMetalTextureGetTexture(in_y_cv);
         id<MTLTexture> in_uv_tex  = in_place ? nil : CVMetalTextureGetTexture(in_uv_cv);
 
-        SiloSubParams p = {
+        PrairieSubParams p = {
             .frame_w   = (uint32_t)ctx->frame_w,
             .frame_h   = (uint32_t)ctx->frame_h,
             .num_tiles = ctx->cached_num_tiles,
@@ -824,7 +824,7 @@ static int silo_subtitles_vt_filter_frame(AVFilterLink *inlink, AVFrame *in)
         @autoreleasepool {
             id<MTLCommandBuffer> cmd = [ctx->mtl_queue commandBufferWithUnretainedReferences];
             if (!cmd) {
-                av_log(avctx, AV_LOG_ERROR, "silo_subtitles_vt failed to create Metal command buffer\n");
+                av_log(avctx, AV_LOG_ERROR, "prairie_subtitles_vt failed to create Metal command buffer\n");
                 err = AVERROR_EXTERNAL;
                 goto fail;
             }
@@ -863,7 +863,7 @@ static int silo_subtitles_vt_filter_frame(AVFilterLink *inlink, AVFrame *in)
             [cmd commit];
             [cmd waitUntilCompleted];
             if (cmd.status != MTLCommandBufferStatusCompleted) {
-                av_log(avctx, AV_LOG_ERROR, "silo_subtitles_vt Metal command buffer failed: %s\n",
+                av_log(avctx, AV_LOG_ERROR, "prairie_subtitles_vt Metal command buffer failed: %s\n",
                        cmd.error ? cmd.error.description.UTF8String : "unknown");
                 err = AVERROR_EXTERNAL;
                 goto fail;
@@ -891,10 +891,10 @@ fail:
     return err;
 }
 
-#define OFFSET(x) offsetof(SiloSubtitlesVTContext, x)
+#define OFFSET(x) offsetof(PrairieSubtitlesVTContext, x)
 #define FLAGS (AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_FILTERING_PARAM)
 
-static const AVOption silo_subtitles_vt_options[] = {
+static const AVOption prairie_subtitles_vt_options[] = {
     { "filename",      "Set subtitle file or media container path", OFFSET(filename),     AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
     { "f",             "Set subtitle file or media container path", OFFSET(filename),     AV_OPT_TYPE_STRING,     { .str = NULL }, 0, 0, FLAGS },
     { "original_size", "Set original video size",                   OFFSET(original_w),   AV_OPT_TYPE_IMAGE_SIZE, { .str = NULL }, 0, 0, FLAGS },
@@ -911,35 +911,35 @@ static const AVOption silo_subtitles_vt_options[] = {
     { NULL }
 };
 
-AVFILTER_DEFINE_CLASS(silo_subtitles_vt);
+AVFILTER_DEFINE_CLASS(prairie_subtitles_vt);
 
-static const AVFilterPad silo_subtitles_vt_inputs[] = {
+static const AVFilterPad prairie_subtitles_vt_inputs[] = {
     {
         .name         = "default",
         .type         = AVMEDIA_TYPE_VIDEO,
-        .config_props = silo_subtitles_vt_config_input,
-        .filter_frame = silo_subtitles_vt_filter_frame,
+        .config_props = prairie_subtitles_vt_config_input,
+        .filter_frame = prairie_subtitles_vt_filter_frame,
     },
 };
 
-static const AVFilterPad silo_subtitles_vt_outputs[] = {
+static const AVFilterPad prairie_subtitles_vt_outputs[] = {
     {
         .name         = "default",
         .type         = AVMEDIA_TYPE_VIDEO,
-        .config_props = silo_subtitles_vt_config_output,
+        .config_props = prairie_subtitles_vt_config_output,
     },
 };
 
-const FFFilter ff_vf_silo_subtitles_vt = {
-    .p.name         = "silo_subtitles_vt",
-    .p.description  = NULL_IF_CONFIG_SMALL("Silo zero-copy event-driven Metal dirty-rect libass subtitle burn-in for VideoToolbox."),
-    .priv_size      = sizeof(SiloSubtitlesVTContext),
-    .p.priv_class   = &silo_subtitles_vt_class,
-    .init           = silo_subtitles_vt_init,
-    .uninit         = silo_subtitles_vt_uninit,
+const FFFilter ff_vf_prairie_subtitles_vt = {
+    .p.name         = "prairie_subtitles_vt",
+    .p.description  = NULL_IF_CONFIG_SMALL("Prairie zero-copy event-driven Metal dirty-rect libass subtitle burn-in for VideoToolbox."),
+    .priv_size      = sizeof(PrairieSubtitlesVTContext),
+    .p.priv_class   = &prairie_subtitles_vt_class,
+    .init           = prairie_subtitles_vt_init,
+    .uninit         = prairie_subtitles_vt_uninit,
     FILTER_SINGLE_PIXFMT(AV_PIX_FMT_VIDEOTOOLBOX),
-    FILTER_INPUTS(silo_subtitles_vt_inputs),
-    FILTER_OUTPUTS(silo_subtitles_vt_outputs),
+    FILTER_INPUTS(prairie_subtitles_vt_inputs),
+    FILTER_OUTPUTS(prairie_subtitles_vt_outputs),
     .flags_internal = FF_FILTER_FLAG_HWFRAME_AWARE,
     .p.flags        = AVFILTER_FLAG_HWDEVICE,
 };

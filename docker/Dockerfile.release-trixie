@@ -1,20 +1,20 @@
-# Release build image for Silo FFmpeg targeting Debian Trixie (matching silo-server runtime).
-# Produces /opt/silo-ffmpeg/{bin,lib,share} compiled with Clang CUDA-LLVM. The binaries are
+# Release build image for Prairie FFmpeg targeting Debian Trixie (matching prairie-server runtime).
+# Produces /opt/prairie-ffmpeg/{bin,lib,share} compiled with Clang CUDA-LLVM. The binaries are
 # GPL-3.0-or-later (--enable-gpl --enable-version3); see LICENSE.md. libplacebo v7.360.1 and
 # a custom PGO+LTO libx264 are statically linked; amd64 also bundles the legacy
 # Intel Media SDK runtime (libmfxhw64.so.1.35) for Gen8-Gen11 Intel QSV alongside Debian
 # Trixie's modern Intel VPL runtime (libmfx-gen1.2). All other media codecs dynamically
 # link against Debian Trixie runtime packages (verified in the `runtime-test` stage below).
 # License texts and a SOURCE manifest of the exact upstream commits are installed under
-# /opt/silo-ffmpeg/share/licenses/silo-ffmpeg.
+# /opt/prairie-ffmpeg/share/licenses/prairie-ffmpeg.
 #
-# JELLYFIN_FFMPEG_TAG and SILO_FFMPEG_VERSION have no defaults: pass them from UPSTREAM.env
+# JELLYFIN_FFMPEG_TAG and PRAIRIE_FFMPEG_VERSION have no defaults: pass them from UPSTREAM.env
 # (scripts/build-linux.sh does) so the version banner and SOURCE manifest match the release.
 FROM debian:trixie AS builder
 
 ARG TARGETARCH=amd64
 ARG JELLYFIN_FFMPEG_TAG
-ARG SILO_FFMPEG_VERSION
+ARG PRAIRIE_FFMPEG_VERSION
 ARG FFNVCODEC_TAG=n13.0.19.1
 ARG VULKAN_HEADERS_TAG=v1.4.355
 ARG LIBPLACEBO_TAG=v7.360.1
@@ -24,10 +24,10 @@ ARG X264_COMMIT=0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee
 ENV DEBIAN_FRONTEND=noninteractive
 # Staging area for third-party license texts and source commits, assembled into the
 # release prefix after the build.
-ENV LICENSE_STAGE=/usr/local/share/silo-ffmpeg-licenses
+ENV LICENSE_STAGE=/usr/local/share/prairie-ffmpeg-licenses
 
-RUN test -n "${JELLYFIN_FFMPEG_TAG}" && test -n "${SILO_FFMPEG_VERSION}" \
-    || { echo "Pass --build-arg JELLYFIN_FFMPEG_TAG and SILO_FFMPEG_VERSION from UPSTREAM.env" >&2; exit 1; }
+RUN test -n "${JELLYFIN_FFMPEG_TAG}" && test -n "${PRAIRIE_FFMPEG_VERSION}" \
+    || { echo "Pass --build-arg JELLYFIN_FFMPEG_TAG and PRAIRIE_FFMPEG_VERSION from UPSTREAM.env" >&2; exit 1; }
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     autoconf automake build-essential ca-certificates cmake curl git \
@@ -84,19 +84,19 @@ RUN if [ "${TARGETARCH}" = "amd64" ]; then \
         https://github.com/Intel-Media-SDK/MediaSDK.git /tmp/msdk; \
       cmake -S /tmp/msdk -B /tmp/msdk/build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_INSTALL_PREFIX=/opt/silo-ffmpeg \
+        -DCMAKE_INSTALL_PREFIX=/opt/prairie-ffmpeg \
         -DBUILD_ALL=OFF -DBUILD_RUNTIME=ON -DBUILD_DISPATCHER=OFF \
         -DBUILD_SAMPLES=OFF -DBUILD_TESTS=OFF -DBUILD_TOOLS=OFF \
         -DENABLE_OPENCL=OFF -DENABLE_WAYLAND=OFF -DENABLE_X11=OFF -DENABLE_X11_DRI3=OFF \
         -DENABLE_TEXTLOG=OFF -DENABLE_STAT=OFF \
         -DCMAKE_CXX_FLAGS="-Wno-error"; \
       ninja -C /tmp/msdk/build install; \
-      strip --strip-unneeded /opt/silo-ffmpeg/lib/libmfxhw64.so.* /opt/silo-ffmpeg/lib/mfx/*.so; \
+      strip --strip-unneeded /opt/prairie-ffmpeg/lib/libmfxhw64.so.* /opt/prairie-ffmpeg/lib/mfx/*.so; \
       mkdir -p "${LICENSE_STAGE}/intel-media-sdk"; \
       cp /tmp/msdk/LICENSE /tmp/msdk/NOTICE "${LICENSE_STAGE}/intel-media-sdk/"; \
       printf 'Intel Media SDK  https://github.com/Intel-Media-SDK/MediaSDK  %s  %s  (amd64 only)\n' \
         "${INTEL_MSDK_TAG}" "$(git -C /tmp/msdk rev-parse HEAD)" >> "${LICENSE_STAGE}/SOURCE.parts"; \
-      rm -rf /tmp/msdk /opt/silo-ffmpeg/lib/pkgconfig/libmfxhw64.pc; \
+      rm -rf /tmp/msdk /opt/prairie-ffmpeg/lib/pkgconfig/libmfxhw64.pc; \
     fi
 
 # Static libplacebo v7.360.1 (matches jellyfin-ffmpeg 8.1.3)
@@ -219,20 +219,20 @@ RUN git clone --depth 1 --branch "${JELLYFIN_FFMPEG_TAG}" \
          "${JELLYFIN_FFMPEG_TAG}" "$(git rev-parse HEAD)" >> "${LICENSE_STAGE}/SOURCE.parts" \
     && QUILT_PATCHES=debian/patches quilt push -a
 
-# Apply Silo filter overlay and codec patches (run twice to verify idempotency)
-COPY src/ /build/silo-overlay/src/
-COPY patches/ /build/silo-overlay/patches/
-COPY tests/ /build/silo-overlay/tests/
-COPY scripts/apply-overlay.sh /build/silo-overlay/scripts/apply-overlay.sh
-COPY LICENSE.md NOTICE COPYING.GPLv3 COPYING.LGPLv2.1 /build/silo-overlay/
-RUN chmod +x /build/silo-overlay/scripts/apply-overlay.sh \
-    && /build/silo-overlay/scripts/apply-overlay.sh /build/ffmpeg \
-    && /build/silo-overlay/scripts/apply-overlay.sh /build/ffmpeg
+# Apply Prairie filter overlay and codec patches (run twice to verify idempotency)
+COPY src/ /build/prairie-overlay/src/
+COPY patches/ /build/prairie-overlay/patches/
+COPY tests/ /build/prairie-overlay/tests/
+COPY scripts/apply-overlay.sh /build/prairie-overlay/scripts/apply-overlay.sh
+COPY LICENSE.md NOTICE COPYING.GPLv3 COPYING.LGPLv2.1 /build/prairie-overlay/
+RUN chmod +x /build/prairie-overlay/scripts/apply-overlay.sh \
+    && /build/prairie-overlay/scripts/apply-overlay.sh /build/ffmpeg \
+    && /build/prairie-overlay/scripts/apply-overlay.sh /build/ffmpeg
 
 # Configure, compile, run FFmpeg-linked unit tests, and assemble clean runtime prefix
 WORKDIR /build/ffmpeg
 # Declared here so a new commit only invalidates this last build step.
-ARG SILO_FFMPEG_COMMIT=
+ARG PRAIRIE_FFMPEG_COMMIT=
 RUN set -eux; \
     EXTRA_ARCH_FLAGS=""; \
     if [ "${TARGETARCH}" = "amd64" ]; then \
@@ -242,8 +242,8 @@ RUN set -eux; \
     fi; \
     PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:/usr/local/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/pkgconfig:/usr/local/share/pkgconfig" \
     ./configure \
-      --prefix=/opt/silo-ffmpeg \
-      --extra-version="Silo-${SILO_FFMPEG_VERSION}" \
+      --prefix=/opt/prairie-ffmpeg \
+      --extra-version="Prairie-${PRAIRIE_FFMPEG_VERSION}" \
       --disable-doc --disable-ffplay --disable-debug \
       --enable-gpl --enable-version3 \
       --enable-lto=auto \
@@ -261,39 +261,39 @@ RUN set -eux; \
       --extra-ldflags="-L/usr/local/lib -Wl,-rpath,\$\$ORIGIN/../lib" \
       ${EXTRA_ARCH_FLAGS} \
     && make -j"$(nproc)" install \
-    && gcc -std=c11 -O2 -flto=auto -Wall -Wextra -Werror -DSILO_UNIT_WITH_FFMPEG \
-       -I/opt/silo-ffmpeg/include -I/build/silo-overlay/src/libavfilter \
-       /build/silo-overlay/src/libavfilter/silo_color.c \
-       /build/silo-overlay/tests/test_silo_unit.c \
-       $(PKG_CONFIG_PATH=/opt/silo-ffmpeg/lib/pkgconfig pkg-config --static --libs libavutil) \
-       -o /tmp/test_silo_unit \
-    && /tmp/test_silo_unit \
-    && rm -f /tmp/test_silo_unit \
-    && mkdir -p /opt/silo-ffmpeg-dist/bin \
-    && cp -a /opt/silo-ffmpeg/bin/ffmpeg /opt/silo-ffmpeg/bin/ffprobe /opt/silo-ffmpeg-dist/bin/ \
+    && gcc -std=c11 -O2 -flto=auto -Wall -Wextra -Werror -DPRAIRIE_UNIT_WITH_FFMPEG \
+       -I/opt/prairie-ffmpeg/include -I/build/prairie-overlay/src/libavfilter \
+       /build/prairie-overlay/src/libavfilter/prairie_color.c \
+       /build/prairie-overlay/tests/test_prairie_unit.c \
+       $(PKG_CONFIG_PATH=/opt/prairie-ffmpeg/lib/pkgconfig pkg-config --static --libs libavutil) \
+       -o /tmp/test_prairie_unit \
+    && /tmp/test_prairie_unit \
+    && rm -f /tmp/test_prairie_unit \
+    && mkdir -p /opt/prairie-ffmpeg-dist/bin \
+    && cp -a /opt/prairie-ffmpeg/bin/ffmpeg /opt/prairie-ffmpeg/bin/ffprobe /opt/prairie-ffmpeg-dist/bin/ \
     && if [ "${TARGETARCH}" = "amd64" ]; then \
-         mkdir -p /opt/silo-ffmpeg-dist/lib /opt/silo-ffmpeg-dist/share; \
-         cp -a /opt/silo-ffmpeg/lib/libmfxhw64.so* /opt/silo-ffmpeg/lib/mfx /opt/silo-ffmpeg-dist/lib/; \
-         cp -a /opt/silo-ffmpeg/share/mfx /opt/silo-ffmpeg-dist/share/; \
+         mkdir -p /opt/prairie-ffmpeg-dist/lib /opt/prairie-ffmpeg-dist/share; \
+         cp -a /opt/prairie-ffmpeg/lib/libmfxhw64.so* /opt/prairie-ffmpeg/lib/mfx /opt/prairie-ffmpeg-dist/lib/; \
+         cp -a /opt/prairie-ffmpeg/share/mfx /opt/prairie-ffmpeg-dist/share/; \
        fi \
-    && LIC=/opt/silo-ffmpeg-dist/share/licenses/silo-ffmpeg \
+    && LIC=/opt/prairie-ffmpeg-dist/share/licenses/prairie-ffmpeg \
     && mkdir -p "$LIC" \
-    && cp /build/silo-overlay/LICENSE.md /build/silo-overlay/NOTICE \
-          /build/silo-overlay/COPYING.GPLv3 /build/silo-overlay/COPYING.LGPLv2.1 "$LIC/" \
+    && cp /build/prairie-overlay/LICENSE.md /build/prairie-overlay/NOTICE \
+          /build/prairie-overlay/COPYING.GPLv3 /build/prairie-overlay/COPYING.LGPLv2.1 "$LIC/" \
     && cp /build/ffmpeg/LICENSE.md "$LIC/FFmpeg-LICENSE.md" \
     && cp /build/ffmpeg/debian/copyright "$LIC/jellyfin-ffmpeg.copyright" \
     && cp -a "${LICENSE_STAGE}/." "$LIC/" \
     && rm "$LIC/SOURCE.parts" \
     && { \
-         echo "silo-ffmpeg ${SILO_FFMPEG_VERSION} (linux-${TARGETARCH}) was built from these sources."; \
+         echo "prairie-ffmpeg ${PRAIRIE_FFMPEG_VERSION} (linux-${TARGETARCH}) was built from these sources."; \
          echo "The release binaries are GPL-3.0-or-later; see LICENSE.md and NOTICE."; \
          echo; \
          echo "Component  Repository  Tag  Commit"; \
-         printf 'silo-ffmpeg  https://github.com/Silo-Server/silo-ffmpeg  v%s  %s\n' \
-           "${SILO_FFMPEG_VERSION}" "${SILO_FFMPEG_COMMIT:-not recorded}"; \
+         printf 'prairie-ffmpeg  https://github.com/Prairie-Server/prairie-ffmpeg  v%s  %s\n' \
+           "${PRAIRIE_FFMPEG_VERSION}" "${PRAIRIE_FFMPEG_COMMIT:-not recorded}"; \
          cat "${LICENSE_STAGE}/SOURCE.parts"; \
          echo; \
-         echo "jellyfin-ffmpeg's debian/patches series is applied with quilt before the Silo overlay"; \
+         echo "jellyfin-ffmpeg's debian/patches series is applied with quilt before the Prairie overlay"; \
          echo "(scripts/apply-overlay.sh). Debian Trixie packages in the build image:"; \
          dpkg-query -W -f='  ${Package} ${Version}\n' | sort; \
        } > "$LIC/SOURCE"
@@ -314,50 +314,50 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && if [ "${TARGETARCH}" = "amd64" ]; then apt-get install -y --no-install-recommends libvpl2 libmfx-gen1.2; fi \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /opt/silo-ffmpeg-dist /opt/silo-ffmpeg
+COPY --from=builder /opt/prairie-ffmpeg-dist /opt/prairie-ffmpeg
 
 RUN set -eux; \
-    ! ldd /opt/silo-ffmpeg/bin/ffmpeg | grep -q "not found"; \
-    ! ldd /opt/silo-ffmpeg/bin/ffprobe | grep -q "not found"; \
-    ! ldd /opt/silo-ffmpeg/bin/ffmpeg | grep -iq "libx264"; \
-    ! ldd /opt/silo-ffmpeg/bin/ffprobe | grep -iq "libx264"; \
+    ! ldd /opt/prairie-ffmpeg/bin/ffmpeg | grep -q "not found"; \
+    ! ldd /opt/prairie-ffmpeg/bin/ffprobe | grep -q "not found"; \
+    ! ldd /opt/prairie-ffmpeg/bin/ffmpeg | grep -iq "libx264"; \
+    ! ldd /opt/prairie-ffmpeg/bin/ffprobe | grep -iq "libx264"; \
     for f in LICENSE.md NOTICE COPYING.GPLv3 COPYING.LGPLv2.1 FFmpeg-LICENSE.md jellyfin-ffmpeg.copyright \
              SOURCE nv-codec-headers.LICENSE Vulkan-Headers/LICENSE.md libplacebo/LICENSE fast_float/LICENSE-MIT \
              x264/COPYING; do \
-        test -s "/opt/silo-ffmpeg/share/licenses/silo-ffmpeg/$f"; \
+        test -s "/opt/prairie-ffmpeg/share/licenses/prairie-ffmpeg/$f"; \
     done; \
-    grep -q '^jellyfin-ffmpeg ' /opt/silo-ffmpeg/share/licenses/silo-ffmpeg/SOURCE; \
-    grep -q '^libplacebo ' /opt/silo-ffmpeg/share/licenses/silo-ffmpeg/SOURCE; \
-    grep -q '^x264 ' /opt/silo-ffmpeg/share/licenses/silo-ffmpeg/SOURCE; \
+    grep -q '^jellyfin-ffmpeg ' /opt/prairie-ffmpeg/share/licenses/prairie-ffmpeg/SOURCE; \
+    grep -q '^libplacebo ' /opt/prairie-ffmpeg/share/licenses/prairie-ffmpeg/SOURCE; \
+    grep -q '^x264 ' /opt/prairie-ffmpeg/share/licenses/prairie-ffmpeg/SOURCE; \
     if [ "${TARGETARCH}" = "amd64" ]; then \
-        ! ldd /opt/silo-ffmpeg/lib/libmfxhw64.so.1.35 | grep -q "not found"; \
-        test -s /opt/silo-ffmpeg/share/licenses/silo-ffmpeg/intel-media-sdk/LICENSE; \
+        ! ldd /opt/prairie-ffmpeg/lib/libmfxhw64.so.1.35 | grep -q "not found"; \
+        test -s /opt/prairie-ffmpeg/share/licenses/prairie-ffmpeg/intel-media-sdk/LICENSE; \
     fi; \
-    FILTERS="$(/opt/silo-ffmpeg/bin/ffmpeg -hide_banner -filters)"; \
-    for f in silo_tonemap silo_tonemap_cuda silo_tonemap_opencl silo_subtitles_cuda \
-             silo_scale silo_scale_cuda silo_scale_opencl \
+    FILTERS="$(/opt/prairie-ffmpeg/bin/ffmpeg -hide_banner -filters)"; \
+    for f in prairie_tonemap prairie_tonemap_cuda prairie_tonemap_opencl prairie_subtitles_cuda \
+             prairie_scale prairie_scale_cuda prairie_scale_opencl \
              tonemapx tonemap_cuda tonemap_opencl scale_opencl overlay_opencl scale_cuda overlay_cuda subtitles zscale; do \
         echo "$FILTERS" | grep -qw "$f"; \
     done; \
-    /opt/silo-ffmpeg/bin/ffmpeg -hide_banner -h filter=silo_subtitles_cuda | grep -q "stream_index"; \
-    /opt/silo-ffmpeg/bin/ffmpeg -hide_banner -h filter=silo_subtitles_cuda | grep -q "charenc"; \
-    /opt/silo-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1918x1080:d=0.1 -vf "format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc,silo_tonemap=tonemap=bt2390" -f null -; \
-    /opt/silo-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1919x1081:d=0.1 -vf "format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc,silo_tonemap=tonemap=bt2390:w=1280:h=-2" -f null -; \
-    if /opt/silo-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=320x180:d=0.1 -vf "format=yuv420p10le,silo_tonemap=w=-2:h=0" -f null -; then \
+    /opt/prairie-ffmpeg/bin/ffmpeg -hide_banner -h filter=prairie_subtitles_cuda | grep -q "stream_index"; \
+    /opt/prairie-ffmpeg/bin/ffmpeg -hide_banner -h filter=prairie_subtitles_cuda | grep -q "charenc"; \
+    /opt/prairie-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1918x1080:d=0.1 -vf "format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc,prairie_tonemap=tonemap=bt2390" -f null -; \
+    /opt/prairie-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1919x1081:d=0.1 -vf "format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc,prairie_tonemap=tonemap=bt2390:w=1280:h=-2" -f null -; \
+    if /opt/prairie-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=320x180:d=0.1 -vf "format=yuv420p10le,prairie_tonemap=w=-2:h=0" -f null -; then \
         echo "Expected invalid w=-2:h=0 to fail" >&2; exit 1; \
     fi; \
-    /opt/silo-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1920x1080:d=0.15 -vf "format=yuv420p,silo_scale=w=1280:h=720:algo=lanczos:format=yuv420p" -f null -; \
-    /opt/silo-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1920x1080:d=0.15 -vf "format=p010le,silo_scale=w=1280:h=720:algo=lanczos:format=nv12:dither=1" -f null -; \
-    /opt/silo-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1919x1081:d=0.15 -vf "format=yuv420p,silo_scale=w=-2:h=720:algo=spline36:format=yuv420p" -f null -; \
-    /opt/silo-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1280x720:d=0.15 -vf "format=yuv420p,vflip,silo_scale=w=640:h=360:algo=mitchell:format=yuv420p" -f null -; \
-    H_SCALAR="$(/opt/silo-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1280x720:d=0.15 -vf "format=p010le,silo_scale=w=854:h=480:algo=lanczos:format=nv12:dither=1:simd=0" -f framemd5 -)"; \
-    H_AUTO="$(/opt/silo-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1280x720:d=0.15 -vf "format=p010le,silo_scale=w=854:h=480:algo=lanczos:format=nv12:dither=1:simd=-1" -f framemd5 -)"; \
+    /opt/prairie-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1920x1080:d=0.15 -vf "format=yuv420p,prairie_scale=w=1280:h=720:algo=lanczos:format=yuv420p" -f null -; \
+    /opt/prairie-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1920x1080:d=0.15 -vf "format=p010le,prairie_scale=w=1280:h=720:algo=lanczos:format=nv12:dither=1" -f null -; \
+    /opt/prairie-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1919x1081:d=0.15 -vf "format=yuv420p,prairie_scale=w=-2:h=720:algo=spline36:format=yuv420p" -f null -; \
+    /opt/prairie-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1280x720:d=0.15 -vf "format=yuv420p,vflip,prairie_scale=w=640:h=360:algo=mitchell:format=yuv420p" -f null -; \
+    H_SCALAR="$(/opt/prairie-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1280x720:d=0.15 -vf "format=p010le,prairie_scale=w=854:h=480:algo=lanczos:format=nv12:dither=1:simd=0" -f framemd5 -)"; \
+    H_AUTO="$(/opt/prairie-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1280x720:d=0.15 -vf "format=p010le,prairie_scale=w=854:h=480:algo=lanczos:format=nv12:dither=1:simd=-1" -f framemd5 -)"; \
     test "$H_SCALAR" = "$H_AUTO"; \
-    if /opt/silo-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=320x180:d=0.1 -vf "format=yuv420p,silo_scale=w=-2:h=0" -f null -; then \
-        echo "Expected invalid silo_scale w=-2:h=0 to fail" >&2; exit 1; \
+    if /opt/prairie-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=320x180:d=0.1 -vf "format=yuv420p,prairie_scale=w=-2:h=0" -f null -; then \
+        echo "Expected invalid prairie_scale w=-2:h=0 to fail" >&2; exit 1; \
     fi; \
-    /opt/silo-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1280x720:d=0.5 -vf "format=yuv420p,silo_scale=w=854:h=480:algo=lanczos:format=yuv420p" -c:v libx264 -preset faster -crf 22 -x264-params "mbtree=1:rc-lookahead=15:trellis=1:aq-mode=2:aq-strength=0.8:deblock=-1,-1" -f null -
+    /opt/prairie-ffmpeg/bin/ffmpeg -v error -f lavfi -i testsrc2=s=1280x720:d=0.5 -vf "format=yuv420p,prairie_scale=w=854:h=480:algo=lanczos:format=yuv420p" -c:v libx264 -preset faster -crf 22 -x264-params "mbtree=1:rc-lookahead=15:trellis=1:aq-mode=2:aq-strength=0.8:deblock=-1,-1" -f null -
 
 # Package clean runtime-only tarball
 FROM scratch AS artifact
-COPY --from=builder /opt/silo-ffmpeg-dist /opt/silo-ffmpeg
+COPY --from=builder /opt/prairie-ffmpeg-dist /opt/prairie-ffmpeg

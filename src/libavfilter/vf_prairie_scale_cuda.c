@@ -1,5 +1,5 @@
 /*
- * Silo high-speed CUDA SDR scaling & 10-bit->8-bit dither filter.
+ * Prairie high-speed CUDA SDR scaling & 10-bit->8-bit dither filter.
  *
  * Replaces FFmpeg's scale_cuda with:
  *   - Zero per-frame cuTexObjectCreate/Destroy thrashing
@@ -31,20 +31,20 @@
 #include "cuda/load_helper.h"
 #include "filters.h"
 #include "formats.h"
-#include "silo_scale_common.h"
+#include "prairie_scale_common.h"
 #include "video.h"
 
-#define SILO_SCALE_FMT_NV12    0
-#define SILO_SCALE_FMT_YUV420P 1
-#define SILO_SCALE_FMT_P010    2
-#define SILO_SCALE_FMT_P016    3
+#define PRAIRIE_SCALE_FMT_NV12    0
+#define PRAIRIE_SCALE_FMT_YUV420P 1
+#define PRAIRIE_SCALE_FMT_P010    2
+#define PRAIRIE_SCALE_FMT_P016    3
 
 #define DIV_UP(a, b) (((a) + (b) - 1) / (b))
 #define CHECK_CU(x)  FF_CUDA_CHECK_DL(ctx, s->hwctx->internal->cuda_dl, x)
 
-typedef struct SiloInt4 {
+typedef struct PrairieInt4 {
     int32_t x, y, z, w;
-} SiloInt4;
+} PrairieInt4;
 
 static const enum AVPixelFormat supported_in_formats[] = {
     AV_PIX_FMT_NV12,
@@ -58,7 +58,7 @@ static const enum AVPixelFormat supported_out_formats[] = {
     AV_PIX_FMT_YUV420P,
 };
 
-typedef struct SiloScaleCUDAContext {
+typedef struct PrairieScaleCUDAContext {
     const AVClass *class;
 
     int opt_w;
@@ -103,7 +103,7 @@ typedef struct SiloScaleCUDAContext {
     int cur_src_cw, cur_src_ch;
     int cur_crop_x_odd, cur_crop_y_odd;
     enum AVChromaLocation cur_chroma_loc;
-} SiloScaleCUDAContext;
+} PrairieScaleCUDAContext;
 
 static int fmt_in_list(enum AVPixelFormat fmt, const enum AVPixelFormat *list, int n)
 {
@@ -116,17 +116,17 @@ static int fmt_in_list(enum AVPixelFormat fmt, const enum AVPixelFormat *list, i
 static int pixfmt_to_id(enum AVPixelFormat fmt)
 {
     switch (fmt) {
-    case AV_PIX_FMT_NV12:    return SILO_SCALE_FMT_NV12;
-    case AV_PIX_FMT_YUV420P: return SILO_SCALE_FMT_YUV420P;
-    case AV_PIX_FMT_P010:    return SILO_SCALE_FMT_P010;
-    case AV_PIX_FMT_P016:    return SILO_SCALE_FMT_P016;
+    case AV_PIX_FMT_NV12:    return PRAIRIE_SCALE_FMT_NV12;
+    case AV_PIX_FMT_YUV420P: return PRAIRIE_SCALE_FMT_YUV420P;
+    case AV_PIX_FMT_P010:    return PRAIRIE_SCALE_FMT_P010;
+    case AV_PIX_FMT_P016:    return PRAIRIE_SCALE_FMT_P016;
     default:                 return -1;
     }
 }
 
 static void free_gpu_ptr(AVFilterContext *ctx, CUdeviceptr *p)
 {
-    SiloScaleCUDAContext *s = ctx->priv;
+    PrairieScaleCUDAContext *s = ctx->priv;
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
     if (*p) {
         CHECK_CU(cu->cuMemFree(*p));
@@ -136,7 +136,7 @@ static void free_gpu_ptr(AVFilterContext *ctx, CUdeviceptr *p)
 
 static void free_gpu_buffers(AVFilterContext *ctx)
 {
-    SiloScaleCUDAContext *s = ctx->priv;
+    PrairieScaleCUDAContext *s = ctx->priv;
     free_gpu_ptr(ctx, &s->d_hy);
     free_gpu_ptr(ctx, &s->d_huv);
     free_gpu_ptr(ctx, &s->d_hy_spans);
@@ -152,19 +152,19 @@ static void free_gpu_buffers(AVFilterContext *ctx)
 
 static int upload_tap_table_cuda(AVFilterContext *ctx,
                                  int in_dim, int out_dim, double scale,
-                                 enum SiloScaleAlgo algo,
+                                 enum PrairieScaleAlgo algo,
                                  double shift, float scale_mult,
                                  CUdeviceptr *d_spans, CUdeviceptr *d_weights)
 {
-    SiloScaleCUDAContext *s = ctx->priv;
+    PrairieScaleCUDAContext *s = ctx->priv;
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
 
     const double fs     = fmax(scale, 1.0);
     const double inv_fs = 1.0 / fs;
-    const double rad    = (double)silo_scale_kernel_radius(algo) * fs;
+    const double rad    = (double)prairie_scale_kernel_radius(algo) * fs;
     const int max_raw   = (int)ceil(2.0 * rad) + 4;
 
-    SiloInt4 *spans = av_calloc((size_t)out_dim, sizeof(*spans));
+    PrairieInt4 *spans = av_calloc((size_t)out_dim, sizeof(*spans));
     size_t w_cap = (size_t)out_dim * (size_t)max_raw;
     float *wts   = av_calloc(w_cap, sizeof(*wts));
     size_t w_cnt = 0;
@@ -197,7 +197,7 @@ static int upload_tap_table_cuda(AVFilterContext *ctx,
         size_t start = w_cnt;
         double wsum = 0.0;
         for (int k = 0; k < cnt; k++) {
-            double w = silo_scale_kernel_weight(algo, (c - (double)(x0 + k)) * inv_fs);
+            double w = prairie_scale_kernel_weight(algo, (c - (double)(x0 + k)) * inv_fs);
             wts[w_cnt++] = (float)w;
             wsum += w;
         }
@@ -239,7 +239,7 @@ done:
 
 static av_cold int init(AVFilterContext *ctx)
 {
-    SiloScaleCUDAContext *s = ctx->priv;
+    PrairieScaleCUDAContext *s = ctx->priv;
 
     if (!s->format_str || !strcmp(s->format_str, "same") || !strcmp(s->format_str, "auto")) {
         s->out_fmt = AV_PIX_FMT_NONE;
@@ -247,7 +247,7 @@ static av_cold int init(AVFilterContext *ctx)
         s->out_fmt = av_get_pix_fmt(s->format_str);
         if (!fmt_in_list(s->out_fmt, supported_out_formats, FF_ARRAY_ELEMS(supported_out_formats))) {
             av_log(ctx, AV_LOG_ERROR,
-                   "silo_scale_cuda: unsupported output format '%s' (supported: same, nv12, yuv420p)\n",
+                   "prairie_scale_cuda: unsupported output format '%s' (supported: same, nv12, yuv420p)\n",
                    s->format_str);
             return AVERROR(EINVAL);
         }
@@ -257,7 +257,7 @@ static av_cold int init(AVFilterContext *ctx)
 
 static av_cold void uninit(AVFilterContext *ctx)
 {
-    SiloScaleCUDAContext *s = ctx->priv;
+    PrairieScaleCUDAContext *s = ctx->priv;
 
     if (s->hwctx) {
         CudaFunctions *cu = s->hwctx->internal->cuda_dl;
@@ -280,25 +280,25 @@ static av_cold int config_props(AVFilterLink *outlink)
     AVFilterLink *inlink = ctx->inputs[0];
     FilterLink *inl  = ff_filter_link(inlink);
     FilterLink *outl = ff_filter_link(outlink);
-    SiloScaleCUDAContext *s = ctx->priv;
+    PrairieScaleCUDAContext *s = ctx->priv;
     AVHWFramesContext *in_frames_ctx;
     AVHWFramesContext *out_frames_ctx;
     CudaFunctions *cu;
     CUcontext dummy;
     int ret;
 
-    extern const unsigned char ff_silo_scale_ptx_data[];
-    extern const unsigned int  ff_silo_scale_ptx_len;
+    extern const unsigned char ff_prairie_scale_ptx_data[];
+    extern const unsigned int  ff_prairie_scale_ptx_len;
 
     if (!inl->hw_frames_ctx) {
-        av_log(ctx, AV_LOG_ERROR, "silo_scale_cuda requires a CUDA hardware frames context\n");
+        av_log(ctx, AV_LOG_ERROR, "prairie_scale_cuda requires a CUDA hardware frames context\n");
         return AVERROR(EINVAL);
     }
 
     in_frames_ctx = (AVHWFramesContext *)inl->hw_frames_ctx->data;
     s->in_fmt = in_frames_ctx->sw_format;
     if (!fmt_in_list(s->in_fmt, supported_in_formats, FF_ARRAY_ELEMS(supported_in_formats))) {
-        av_log(ctx, AV_LOG_ERROR, "silo_scale_cuda: unsupported input sw format %s\n",
+        av_log(ctx, AV_LOG_ERROR, "prairie_scale_cuda: unsupported input sw format %s\n",
                av_get_pix_fmt_name(s->in_fmt));
         return AVERROR(ENOSYS);
     }
@@ -315,9 +315,9 @@ static av_cold int config_props(AVFilterLink *outlink)
     s->in_cw = (s->in_w + 1) >> 1;
     s->in_ch = (s->in_h + 1) >> 1;
 
-    ret = silo_ff_resolve_scale_dims(s->in_w, s->in_h, s->opt_w, s->opt_h, &s->out_w, &s->out_h);
+    ret = prairie_ff_resolve_scale_dims(s->in_w, s->in_h, s->opt_w, s->opt_h, &s->out_w, &s->out_h);
     if (ret < 0) {
-        av_log(ctx, AV_LOG_ERROR, "silo_scale_cuda: invalid target dims w=%d h=%d for %dx%d\n",
+        av_log(ctx, AV_LOG_ERROR, "prairie_scale_cuda: invalid target dims w=%d h=%d for %dx%d\n",
                s->opt_w, s->opt_h, s->in_w, s->in_h);
         return ret;
     }
@@ -390,25 +390,25 @@ static av_cold int config_props(AVFilterLink *outlink)
 
     if (!s->cu_module) {
         ret = ff_cuda_load_module(ctx, s->hwctx, &s->cu_module,
-                                  ff_silo_scale_ptx_data, ff_silo_scale_ptx_len);
+                                  ff_prairie_scale_ptx_data, ff_prairie_scale_ptx_len);
         if (ret < 0)
             goto fail_pop;
     }
 
-    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_sep_h, s->cu_module, "silo_scale_sep_h_combined"));
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_sep_h, s->cu_module, "prairie_scale_sep_h_combined"));
     if (ret < 0) goto fail_pop;
-    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_sep_v, s->cu_module, "silo_scale_sep_v_combined"));
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_sep_v, s->cu_module, "prairie_scale_sep_v_combined"));
     if (ret < 0) goto fail_pop;
-    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_1to1_p010, s->cu_module, "silo_scale_1to1_p010_nv12_4x2"));
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_1to1_p010, s->cu_module, "prairie_scale_1to1_p010_nv12_4x2"));
     if (ret < 0) goto fail_pop;
-    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_1to1_generic, s->cu_module, "silo_scale_1to1_generic_2x2"));
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_1to1_generic, s->cu_module, "prairie_scale_1to1_generic_2x2"));
     if (ret < 0) goto fail_pop;
-    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_bilinear, s->cu_module, "silo_scale_bilinear_2x2"));
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_bilinear, s->cu_module, "prairie_scale_bilinear_2x2"));
     if (ret < 0) goto fail_pop;
 
     free_gpu_buffers(ctx);
 
-    if (s->is_scaled && (s->algo != SILO_SCALE_BILINEAR || s->out_w < s->in_w || s->out_h < s->in_h)) {
+    if (s->is_scaled && (s->algo != PRAIRIE_SCALE_BILINEAR || s->out_w < s->in_w || s->out_h < s->in_h)) {
         size_t hy_bytes  = (size_t)s->out_w  * (size_t)s->in_h  * sizeof(uint16_t);
         size_t huv_bytes = (size_t)s->out_cw * (size_t)s->in_ch * 2 * sizeof(uint16_t);
         ret = CHECK_CU(cu->cuMemAlloc(&s->d_hy, hy_bytes));
@@ -431,7 +431,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
 {
     AVFilterContext *ctx = inlink->dst;
     AVFilterLink *outlink = ctx->outputs[0];
-    SiloScaleCUDAContext *s = ctx->priv;
+    PrairieScaleCUDAContext *s = ctx->priv;
     CudaFunctions *cu;
     CUcontext dummy;
     AVFrame *out = NULL;
@@ -523,7 +523,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
     CUdeviceptr dst_v = (CUdeviceptr)out->data[2];
 
     int is_downscale = (src_w > s->out_w || src_h > s->out_h);
-    int need_sep = frame_scaled && (s->algo != SILO_SCALE_BILINEAR || is_downscale);
+    int need_sep = frame_scaled && (s->algo != PRAIRIE_SCALE_BILINEAR || is_downscale);
     if (need_sep && (!s->d_hy || !s->d_huv)) {
         size_t hy_bytes  = (size_t)s->out_w  * (size_t)s->in_h  * sizeof(uint16_t);
         size_t huv_bytes = (size_t)s->out_cw * (size_t)s->in_ch * 2 * sizeof(uint16_t);
@@ -566,7 +566,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
         double scale_x = (double)src_w / (double)s->out_w;
         double scale_y = (double)src_h / (double)s->out_h;
         double csx, csy;
-        silo_scale_chroma_shifts_420(in->chroma_location, scale_x, scale_y, &csx, &csy);
+        prairie_scale_chroma_shifts_420(in->chroma_location, scale_x, scale_y, &csx, &csy);
         csx += 0.5 * (double)crop_x_odd;
         csy += 0.5 * (double)crop_y_odd;
         float fcsx = (float)csx, fcsy = (float)csy;
@@ -593,19 +593,19 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
             double scale_x = (double)src_w / (double)s->out_w;
             double scale_y = (double)src_h / (double)s->out_h;
             double csx, csy;
-            silo_scale_chroma_shifts_420(loc, scale_x, scale_y, &csx, &csy);
+            prairie_scale_chroma_shifts_420(loc, scale_x, scale_y, &csx, &csy);
             csx += 0.5 * (double)crop_x_odd;
             csy += 0.5 * (double)crop_y_odd;
-            ret = upload_tap_table_cuda(ctx, src_w, s->out_w, scale_x, (enum SiloScaleAlgo)s->algo,
+            ret = upload_tap_table_cuda(ctx, src_w, s->out_w, scale_x, (enum PrairieScaleAlgo)s->algo,
                                         0.0, s->in_scale_factor, &s->d_hy_spans, &s->d_hy_weights);
             if (ret < 0) goto fail;
-            ret = upload_tap_table_cuda(ctx, src_h, s->out_h, scale_y, (enum SiloScaleAlgo)s->algo,
+            ret = upload_tap_table_cuda(ctx, src_h, s->out_h, scale_y, (enum PrairieScaleAlgo)s->algo,
                                         0.0, 1.0f, &s->d_vy_spans, &s->d_vy_weights);
             if (ret < 0) goto fail;
-            ret = upload_tap_table_cuda(ctx, src_cw, s->out_cw, scale_x, (enum SiloScaleAlgo)s->algo,
+            ret = upload_tap_table_cuda(ctx, src_cw, s->out_cw, scale_x, (enum PrairieScaleAlgo)s->algo,
                                         csx, s->in_scale_factor, &s->d_huv_spans, &s->d_huv_weights);
             if (ret < 0) goto fail;
-            ret = upload_tap_table_cuda(ctx, src_ch, s->out_ch, scale_y, (enum SiloScaleAlgo)s->algo,
+            ret = upload_tap_table_cuda(ctx, src_ch, s->out_ch, scale_y, (enum PrairieScaleAlgo)s->algo,
                                         csy, 1.0f, &s->d_vuv_spans, &s->d_vuv_weights);
             if (ret < 0) goto fail;
             s->cur_src_w      = src_w;
@@ -677,20 +677,20 @@ fail:
     return ret;
 }
 
-#define OFFSET(x) offsetof(SiloScaleCUDAContext, x)
-static const AVOption silo_scale_cuda_options[] = {
-    { "w", "Output width (0=same, -2=preserve aspect even)", OFFSET(opt_w), AV_OPT_TYPE_INT, { .i64 = 0 }, -2, 16384, SILO_SCALE_OPT_FLAGS },
-    { "h", "Output height (0=same, -2=preserve aspect even)", OFFSET(opt_h), AV_OPT_TYPE_INT, { .i64 = 0 }, -2, 16384, SILO_SCALE_OPT_FLAGS },
-    SILO_SCALE_ALGO_OPTIONS(SiloScaleCUDAContext, algo),
-    { "format", "Output pixel format (same, nv12, yuv420p)", OFFSET(format_str), AV_OPT_TYPE_STRING, { .str = "same" }, 0, 0, SILO_SCALE_OPT_FLAGS },
-    { "dither", "Apply 8x8 ordered Bayer dithering (-1=auto, 0=off, 1=on)", OFFSET(dither), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 1, SILO_SCALE_OPT_FLAGS },
-    { "passthrough", "Zero-copy passthrough when 1:1 and format matches", OFFSET(passthrough), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, SILO_SCALE_OPT_FLAGS },
+#define OFFSET(x) offsetof(PrairieScaleCUDAContext, x)
+static const AVOption prairie_scale_cuda_options[] = {
+    { "w", "Output width (0=same, -2=preserve aspect even)", OFFSET(opt_w), AV_OPT_TYPE_INT, { .i64 = 0 }, -2, 16384, PRAIRIE_SCALE_OPT_FLAGS },
+    { "h", "Output height (0=same, -2=preserve aspect even)", OFFSET(opt_h), AV_OPT_TYPE_INT, { .i64 = 0 }, -2, 16384, PRAIRIE_SCALE_OPT_FLAGS },
+    PRAIRIE_SCALE_ALGO_OPTIONS(PrairieScaleCUDAContext, algo),
+    { "format", "Output pixel format (same, nv12, yuv420p)", OFFSET(format_str), AV_OPT_TYPE_STRING, { .str = "same" }, 0, 0, PRAIRIE_SCALE_OPT_FLAGS },
+    { "dither", "Apply 8x8 ordered Bayer dithering (-1=auto, 0=off, 1=on)", OFFSET(dither), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 1, PRAIRIE_SCALE_OPT_FLAGS },
+    { "passthrough", "Zero-copy passthrough when 1:1 and format matches", OFFSET(passthrough), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, PRAIRIE_SCALE_OPT_FLAGS },
     { NULL }
 };
 
-AVFILTER_DEFINE_CLASS(silo_scale_cuda);
+AVFILTER_DEFINE_CLASS(prairie_scale_cuda);
 
-static const AVFilterPad silo_scale_cuda_inputs[] = {
+static const AVFilterPad prairie_scale_cuda_inputs[] = {
     {
         .name         = "default",
         .type         = AVMEDIA_TYPE_VIDEO,
@@ -698,7 +698,7 @@ static const AVFilterPad silo_scale_cuda_inputs[] = {
     },
 };
 
-static const AVFilterPad silo_scale_cuda_outputs[] = {
+static const AVFilterPad prairie_scale_cuda_outputs[] = {
     {
         .name         = "default",
         .type         = AVMEDIA_TYPE_VIDEO,
@@ -706,15 +706,15 @@ static const AVFilterPad silo_scale_cuda_outputs[] = {
     },
 };
 
-const FFFilter ff_vf_silo_scale_cuda = {
-    .p.name        = "silo_scale_cuda",
-    .p.description = NULL_IF_CONFIG_SMALL("Silo GPU-accelerated anti-aliased SDR scaler (CUDA)"),
+const FFFilter ff_vf_prairie_scale_cuda = {
+    .p.name        = "prairie_scale_cuda",
+    .p.description = NULL_IF_CONFIG_SMALL("Prairie GPU-accelerated anti-aliased SDR scaler (CUDA)"),
     .init          = init,
     .uninit        = uninit,
-    .priv_size     = sizeof(SiloScaleCUDAContext),
-    .p.priv_class  = &silo_scale_cuda_class,
-    FILTER_INPUTS(silo_scale_cuda_inputs),
-    FILTER_OUTPUTS(silo_scale_cuda_outputs),
+    .priv_size     = sizeof(PrairieScaleCUDAContext),
+    .p.priv_class  = &prairie_scale_cuda_class,
+    FILTER_INPUTS(prairie_scale_cuda_inputs),
+    FILTER_OUTPUTS(prairie_scale_cuda_outputs),
     FILTER_SINGLE_PIXFMT(AV_PIX_FMT_CUDA),
     .flags_internal = FF_FILTER_FLAG_HWFRAME_AWARE,
 };

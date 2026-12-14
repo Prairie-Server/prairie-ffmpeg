@@ -1,14 +1,14 @@
 /*
- * Silo Apple Silicon Metal 3D-LUT HDR-to-SDR tone mapping & fused scale shaders.
+ * Prairie Apple Silicon Metal 3D-LUT HDR-to-SDR tone mapping & fused scale shaders.
  *
  * Implements:
- *   1. silo_lut_gen_metal: on-GPU 3D YCbCr LUT generator matching silo_color.c
+ *   1. prairie_lut_gen_metal: on-GPU 3D YCbCr LUT generator matching prairie_color.c
  *      (BT.2408 203-nit SDR white, PQ/HLG OOTF, Dolby Vision P5/P8 poly+MMR
  *       reshaping, ST 2094-40 HDR10+, perceptual IPT gamut mapping, 12 curves).
- *   2. silo_tonemap_apply_4x2 / silo_tonemap_apply_2x2: zero-copy 1:1 VideoToolbox
+ *   2. prairie_tonemap_apply_4x2 / prairie_tonemap_apply_2x2: zero-copy 1:1 VideoToolbox
  *      IOSurface (P010 / NV12 -> NV12) hardware trilinear 3D-LUT apply kernels with
  *      exact AVCHROMA_LOC_LEFT / TOPLEFT / CENTER hardware bilinear chroma siting.
- *   3. silo_tonemap_apply_scale: fused high-quality 4-tap area downscale + 3D-LUT
+ *   3. prairie_tonemap_apply_scale: fused high-quality 4-tap area downscale + 3D-LUT
  *      tone mapping (e.g. 4K P010 -> 720p NV12 in a single Metal dispatch).
  *
  * Copyright (c) 2026 Silo Contributors
@@ -24,7 +24,7 @@
  *   License as published by the Free Software Foundation; either
  *   version 2.1 of the License, or (at your option) any later version.
  *
- * Modified for silo-ffmpeg in 2026.
+ * Modified for prairie-ffmpeg in 2026.
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
@@ -34,23 +34,23 @@
 
 using namespace metal;
 
-#define SILO_SDR_WHITE_NITS    203.0f
-#define SILO_EETF_LUT_SIZE     256
-#define SILO_HUE_LUT_SIZE      256
-#define SILO_DOVI_MAX_PIVOTS   9
-#define SILO_DOVI_MAX_SEGMENTS 8
+#define PRAIRIE_SDR_WHITE_NITS    203.0f
+#define PRAIRIE_EETF_LUT_SIZE     256
+#define PRAIRIE_HUE_LUT_SIZE      256
+#define PRAIRIE_DOVI_MAX_PIVOTS   9
+#define PRAIRIE_DOVI_MAX_SEGMENTS 8
 
-#define SILO_TRC_PQ       0
-#define SILO_TRC_HLG      1
-#define SILO_TRC_DOVI_IPT 2
-#define SILO_TRC_BT709    3
+#define PRAIRIE_TRC_PQ       0
+#define PRAIRIE_TRC_HLG      1
+#define PRAIRIE_TRC_DOVI_IPT 2
+#define PRAIRIE_TRC_BT709    3
 
-#define SILO_GAMUT_PERCEPTUAL 0
+#define PRAIRIE_GAMUT_PERCEPTUAL 0
 
-#define SILO_OUT_TRC_BT1886  0
-#define SILO_OUT_TRC_BT709   1
-#define SILO_OUT_TRC_SRGB    2
-#define SILO_OUT_TRC_GAMMA22 3
+#define PRAIRIE_OUT_TRC_BT1886  0
+#define PRAIRIE_OUT_TRC_BT709   1
+#define PRAIRIE_OUT_TRC_SRGB    2
+#define PRAIRIE_OUT_TRC_GAMMA22 3
 
 #define PQ_M1 (2610.0f / 16384.0f)
 #define PQ_M2 (2523.0f / 32.0f)
@@ -62,24 +62,24 @@ using namespace metal;
 #define HLG_B 0.28466892f
 #define HLG_C 0.55991073f
 
-#define SILO_PI 3.14159265358979323846f
+#define PRAIRIE_PI 3.14159265358979323846f
 
-#define SILO_GAMUT_LUT_I 48
-#define SILO_GAMUT_LUT_C 32
-#define SILO_GAMUT_LUT_H 256
+#define PRAIRIE_GAMUT_LUT_I 48
+#define PRAIRIE_GAMUT_LUT_C 32
+#define PRAIRIE_GAMUT_LUT_H 256
 
-/* Exact binary match to SiloDoviComp / SiloDoviParams / SiloColorResolved in silo_color.h */
-struct SiloDoviComp {
+/* Exact binary match to PrairieDoviComp / PrairieDoviParams / PrairieColorResolved in prairie_color.h */
+struct PrairieDoviComp {
     int     num_pivots;
-    float   pivots[SILO_DOVI_MAX_PIVOTS];
-    uint8_t method[SILO_DOVI_MAX_SEGMENTS];
-    uint8_t mmr_order[SILO_DOVI_MAX_SEGMENTS];
-    float   poly_coeffs[SILO_DOVI_MAX_SEGMENTS][3];
-    float   mmr_constant[SILO_DOVI_MAX_SEGMENTS];
-    float   mmr_coeffs[SILO_DOVI_MAX_SEGMENTS][3][7];
+    float   pivots[PRAIRIE_DOVI_MAX_PIVOTS];
+    uint8_t method[PRAIRIE_DOVI_MAX_SEGMENTS];
+    uint8_t mmr_order[PRAIRIE_DOVI_MAX_SEGMENTS];
+    float   poly_coeffs[PRAIRIE_DOVI_MAX_SEGMENTS][3];
+    float   mmr_constant[PRAIRIE_DOVI_MAX_SEGMENTS];
+    float   mmr_coeffs[PRAIRIE_DOVI_MAX_SEGMENTS][3][7];
 };
 
-struct SiloDoviParams {
+struct PrairieDoviParams {
     int          active;
     int          profile;
     int          bl_full_range;
@@ -92,10 +92,10 @@ struct SiloDoviParams {
     float        ycc_to_rgb[3][3];
     float        ycc_to_rgb_offset[3];
     float        rgb_to_lms[3][3];
-    SiloDoviComp comp[3];
+    PrairieDoviComp comp[3];
 };
 
-struct SiloColorResolved {
+struct PrairieColorResolved {
     uint64_t       hash;
 
     int            src_trc;
@@ -115,7 +115,7 @@ struct SiloColorResolved {
     float          src_lms_to_rgb[3][3];
 
     float          dovi_lms_to_bt2020[3][3];
-    SiloDoviParams dovi;
+    PrairieDoviParams dovi;
 
     float          lut_min[3];
     float          lut_max[3];
@@ -141,7 +141,7 @@ struct SiloColorResolved {
     float          tm_output_max_pq;
     float          tm_lut_scale;
     float          tm_lut_offset;
-    float          eetf_lut[SILO_EETF_LUT_SIZE];
+    float          eetf_lut[PRAIRIE_EETF_LUT_SIZE];
 
     float          gamut_min_pq;
     float          gamut_max_pq;
@@ -150,18 +150,18 @@ struct SiloColorResolved {
     float          perceptual_deadzone;
     float          perceptual_strength;
     float          softclip_knee;
-    float          hue_max_c[SILO_HUE_LUT_SIZE];
+    float          hue_max_c[PRAIRIE_HUE_LUT_SIZE];
     uint32_t       _pad;
 };
 
-static_assert(sizeof(SiloDoviComp) == 856, "SiloDoviComp ABI mismatch");
-static_assert(sizeof(SiloDoviParams) == 2688, "SiloDoviParams ABI mismatch");
-static_assert(sizeof(SiloColorResolved) == 5192, "SiloColorResolved ABI mismatch");
-static_assert(__builtin_offsetof(SiloColorResolved, dovi) == 264, "SiloColorResolved.dovi offset mismatch");
-static_assert(__builtin_offsetof(SiloColorResolved, eetf_lut) == 3112, "SiloColorResolved.eetf_lut offset mismatch");
-static_assert(__builtin_offsetof(SiloColorResolved, hue_max_c) == 4164, "SiloColorResolved.hue_max_c offset mismatch");
+static_assert(sizeof(PrairieDoviComp) == 856, "PrairieDoviComp ABI mismatch");
+static_assert(sizeof(PrairieDoviParams) == 2688, "PrairieDoviParams ABI mismatch");
+static_assert(sizeof(PrairieColorResolved) == 5192, "PrairieColorResolved ABI mismatch");
+static_assert(__builtin_offsetof(PrairieColorResolved, dovi) == 264, "PrairieColorResolved.dovi offset mismatch");
+static_assert(__builtin_offsetof(PrairieColorResolved, eetf_lut) == 3112, "PrairieColorResolved.eetf_lut offset mismatch");
+static_assert(__builtin_offsetof(PrairieColorResolved, hue_max_c) == 4164, "PrairieColorResolved.hue_max_c offset mismatch");
 
-struct SiloApplyParams {
+struct PrairieApplyParams {
     float tex_scale[4];   /* bit_scale * lut_scale * (N-1)/N */
     float tex_offset[4];  /* lut_offset * (N-1)/N + 0.5/N    */
     uint  in_w;
@@ -182,7 +182,7 @@ struct SiloApplyParams {
     float uv_scale_off_y;
 };
 
-struct SiloMitchellParams {
+struct PrairieMitchellParams {
     uint     in_w;
     uint     in_h;
     uint     in_cw;
@@ -201,7 +201,7 @@ struct SiloMitchellParams {
     uint64_t dovi_h_plane_stride;
 };
 
-static_assert(sizeof(SiloMitchellParams) == 72, "SiloMitchellParams ABI mismatch");
+static_assert(sizeof(PrairieMitchellParams) == 72, "PrairieMitchellParams ABI mismatch");
 
 constant bool k_enable_dither [[function_constant(0)]];
 
@@ -237,9 +237,9 @@ constant half k_bayer8x8[64] = {
     61.0h/64.0h - 0.5h, 29.0h/64.0h - 0.5h, 53.0h/64.0h - 0.5h, 21.0h/64.0h - 0.5h,
 };
 
-/* ---- Safe math helpers matching silo_color.c ---- */
+/* ---- Safe math helpers matching prairie_color.c ---- */
 
-static inline float silo_pow(float x, float p)
+static inline float prairie_pow(float x, float p)
 {
     return (x > 0.0f) ? pow(x, p) : 0.0f;
 }
@@ -247,18 +247,18 @@ static inline float silo_pow(float x, float p)
 static inline float pq_eotf_10k(float x)
 {
     x = clamp(x, 0.0f, 1.0f);
-    float xp = silo_pow(x, 1.0f / PQ_M2);
+    float xp = prairie_pow(x, 1.0f / PQ_M2);
     float num = max(xp - PQ_C1, 0.0f);
     float den = max(PQ_C2 - PQ_C3 * xp, 1e-12f);
-    return silo_pow(num / den, 1.0f / PQ_M1);
+    return prairie_pow(num / den, 1.0f / PQ_M1);
 }
 
 static inline float pq_oetf_10k(float x)
 {
     x = max(x, 0.0f);
-    float xp = silo_pow(x, PQ_M1);
+    float xp = prairie_pow(x, PQ_M1);
     float v = (PQ_C1 + PQ_C2 * xp) / (1.0f + PQ_C3 * xp);
-    return silo_pow(max(v, 0.0f), PQ_M2);
+    return prairie_pow(max(v, 0.0f), PQ_M2);
 }
 
 static inline float3 mat3_apply_c(constant float m[3][3], float3 v)
@@ -292,25 +292,25 @@ static inline float3 ipt_to_rgb10k(constant float lms2rgb[3][3], float3 ipt)
     return mat3_apply_c(lms2rgb, lms);
 }
 
-static inline float eval_eetf_lut(constant SiloColorResolved &r, float x_pq)
+static inline float eval_eetf_lut(constant PrairieColorResolved &r, float x_pq)
 {
     float u = clamp(x_pq * r.tm_lut_scale + r.tm_lut_offset, 0.0f, 1.0f);
-    float f = u * float(SILO_EETF_LUT_SIZE - 1);
+    float f = u * float(PRAIRIE_EETF_LUT_SIZE - 1);
     int idx = int(f);
-    if (idx >= SILO_EETF_LUT_SIZE - 1)
-        return r.eetf_lut[SILO_EETF_LUT_SIZE - 1];
+    if (idx >= PRAIRIE_EETF_LUT_SIZE - 1)
+        return r.eetf_lut[PRAIRIE_EETF_LUT_SIZE - 1];
     float frac = f - float(idx);
     return mix(r.eetf_lut[idx], r.eetf_lut[idx + 1], frac);
 }
 
-static inline float eval_hue_max_c(constant SiloColorResolved &r, float hue)
+static inline float eval_hue_max_c(constant PrairieColorResolved &r, float hue)
 {
-    float u = hue * (0.5f / SILO_PI) + 0.5f;
+    float u = hue * (0.5f / PRAIRIE_PI) + 0.5f;
     u = u - floor(u);
-    float f = u * float(SILO_HUE_LUT_SIZE - 1);
+    float f = u * float(PRAIRIE_HUE_LUT_SIZE - 1);
     int idx = int(f);
-    if (idx >= SILO_HUE_LUT_SIZE - 1)
-        return r.hue_max_c[SILO_HUE_LUT_SIZE - 1];
+    if (idx >= PRAIRIE_HUE_LUT_SIZE - 1)
+        return r.hue_max_c[PRAIRIE_HUE_LUT_SIZE - 1];
     float frac = f - float(idx);
     return mix(r.hue_max_c[idx], r.hue_max_c[idx + 1], frac);
 }
@@ -329,14 +329,14 @@ static inline float softclip_val(float value, float source, float target, float 
     return sc * (x + a) / max(x + b, 1e-6f) * target;
 }
 
-static inline float3 eval_dovi_reshape(constant SiloDoviParams &dv, float3 sig_in)
+static inline float3 eval_dovi_reshape(constant PrairieDoviParams &dv, float3 sig_in)
 {
     float3 in = clamp(sig_in, 0.0f, 1.0f);
     float out_v[3];
     float in_v[3] = { in.x, in.y, in.z };
 
     for (int c = 0; c < 3; c++) {
-        constant SiloDoviComp &comp = dv.comp[c];
+        constant PrairieDoviComp &comp = dv.comp[c];
         if (comp.num_pivots < 2) {
             out_v[c] = in_v[c];
             continue;
@@ -375,7 +375,7 @@ static inline float3 eval_dovi_reshape(constant SiloDoviParams &dv, float3 sig_i
 constexpr sampler s3d_lut(coord::normalized, address::clamp_to_edge, filter::linear);
 constexpr sampler s2d_lin(coord::normalized, address::clamp_to_edge, filter::linear);
 
-static inline float3 eval_from_lms10k_metal(constant SiloColorResolved &r,
+static inline float3 eval_from_lms10k_metal(constant PrairieColorResolved &r,
                                             float3 lms10k,
                                             texture3d<float, access::sample> gamut_lut)
 {
@@ -406,18 +406,18 @@ static inline float3 eval_from_lms10k_metal(constant SiloColorResolved &r,
 
     /* Perceptual gamut mapping via precomputed 48x32x256 ICh 3D LUT (matches libplacebo) */
     float3 dst_rgb10k;
-    if (r.need_gamut_map != 0 && r.gamut_mode == SILO_GAMUT_PERCEPTUAL) {
+    if (r.need_gamut_map != 0 && r.gamut_mode == PRAIRIE_GAMUT_PERCEPTUAL) {
         float rng = max(r.gamut_max_pq - r.gamut_min_pq, 1e-6f);
         float C = sqrt(ipt.y * ipt.y + ipt.z * ipt.z);
         float h = (C > 1e-7f) ? atan2(ipt.z, ipt.y) : 0.0f;
         float uI = saturate((ipt.x - r.gamut_min_pq) / rng);
         float uC = saturate(2.0f * C);
-        float uH = saturate(h * (0.5f / SILO_PI) + 0.5f);
+        float uH = saturate(h * (0.5f / PRAIRIE_PI) + 0.5f);
 
         float3 tc = float3(
-            fma(uI, float(SILO_GAMUT_LUT_I - 1) / float(SILO_GAMUT_LUT_I), 0.5f / float(SILO_GAMUT_LUT_I)),
-            fma(uC, float(SILO_GAMUT_LUT_C - 1) / float(SILO_GAMUT_LUT_C), 0.5f / float(SILO_GAMUT_LUT_C)),
-            fma(uH, float(SILO_GAMUT_LUT_H - 1) / float(SILO_GAMUT_LUT_H), 0.5f / float(SILO_GAMUT_LUT_H))
+            fma(uI, float(PRAIRIE_GAMUT_LUT_I - 1) / float(PRAIRIE_GAMUT_LUT_I), 0.5f / float(PRAIRIE_GAMUT_LUT_I)),
+            fma(uC, float(PRAIRIE_GAMUT_LUT_C - 1) / float(PRAIRIE_GAMUT_LUT_C), 0.5f / float(PRAIRIE_GAMUT_LUT_C)),
+            fma(uH, float(PRAIRIE_GAMUT_LUT_H - 1) / float(PRAIRIE_GAMUT_LUT_H), 0.5f / float(PRAIRIE_GAMUT_LUT_H))
         );
         float4 g = gamut_lut.sample(s3d_lut, tc);
         ipt = float3(g.x, g.y - (32768.0f / 65535.0f), g.z - (32768.0f / 65535.0f));
@@ -427,33 +427,33 @@ static inline float3 eval_from_lms10k_metal(constant SiloColorResolved &r,
     }
 
     /* 10k-normalized -> SDR-white-normalized [0..1] + output EOTF^-1 */
-    const float k10k_to_sdr = 10000.0f / SILO_SDR_WHITE_NITS;
+    const float k10k_to_sdr = 10000.0f / PRAIRIE_SDR_WHITE_NITS;
     float3 lin = dst_rgb10k * k10k_to_sdr;
     float3 rgb_out;
 
-    if (r.dst_trc == SILO_OUT_TRC_BT1886) {
+    if (r.dst_trc == PRAIRIE_OUT_TRC_BT1886) {
         float3 v = clamp(lin, 0.0f, 1.0f);
-        rgb_out.x = clamp(silo_pow(v.x * r.bt1886_inv_a, 1.0f / 2.4f) - r.bt1886_b, 0.0f, 1.0f);
-        rgb_out.y = clamp(silo_pow(v.y * r.bt1886_inv_a, 1.0f / 2.4f) - r.bt1886_b, 0.0f, 1.0f);
-        rgb_out.z = clamp(silo_pow(v.z * r.bt1886_inv_a, 1.0f / 2.4f) - r.bt1886_b, 0.0f, 1.0f);
-    } else if (r.dst_trc == SILO_OUT_TRC_BT709) {
+        rgb_out.x = clamp(prairie_pow(v.x * r.bt1886_inv_a, 1.0f / 2.4f) - r.bt1886_b, 0.0f, 1.0f);
+        rgb_out.y = clamp(prairie_pow(v.y * r.bt1886_inv_a, 1.0f / 2.4f) - r.bt1886_b, 0.0f, 1.0f);
+        rgb_out.z = clamp(prairie_pow(v.z * r.bt1886_inv_a, 1.0f / 2.4f) - r.bt1886_b, 0.0f, 1.0f);
+    } else if (r.dst_trc == PRAIRIE_OUT_TRC_BT709) {
         float inv_span = 1.0f / (r.dst_max_norm - r.dst_min_norm);
         float3 v = clamp((lin - r.dst_min_norm) * inv_span, 0.0f, 1.0f);
-        rgb_out.x = (v.x < 0.018f) ? (4.5f * v.x) : (1.099f * silo_pow(v.x, 0.45f) - 0.099f);
-        rgb_out.y = (v.y < 0.018f) ? (4.5f * v.y) : (1.099f * silo_pow(v.y, 0.45f) - 0.099f);
-        rgb_out.z = (v.z < 0.018f) ? (4.5f * v.z) : (1.099f * silo_pow(v.z, 0.45f) - 0.099f);
-    } else if (r.dst_trc == SILO_OUT_TRC_SRGB) {
+        rgb_out.x = (v.x < 0.018f) ? (4.5f * v.x) : (1.099f * prairie_pow(v.x, 0.45f) - 0.099f);
+        rgb_out.y = (v.y < 0.018f) ? (4.5f * v.y) : (1.099f * prairie_pow(v.y, 0.45f) - 0.099f);
+        rgb_out.z = (v.z < 0.018f) ? (4.5f * v.z) : (1.099f * prairie_pow(v.z, 0.45f) - 0.099f);
+    } else if (r.dst_trc == PRAIRIE_OUT_TRC_SRGB) {
         float inv_span = 1.0f / (r.dst_max_norm - r.dst_min_norm);
         float3 v = clamp((lin - r.dst_min_norm) * inv_span, 0.0f, 1.0f);
-        rgb_out.x = (v.x < 0.0031308f) ? (12.92f * v.x) : (1.055f * silo_pow(v.x, 1.0f / 2.4f) - 0.055f);
-        rgb_out.y = (v.y < 0.0031308f) ? (12.92f * v.y) : (1.055f * silo_pow(v.y, 1.0f / 2.4f) - 0.055f);
-        rgb_out.z = (v.z < 0.0031308f) ? (12.92f * v.z) : (1.055f * silo_pow(v.z, 1.0f / 2.4f) - 0.055f);
+        rgb_out.x = (v.x < 0.0031308f) ? (12.92f * v.x) : (1.055f * prairie_pow(v.x, 1.0f / 2.4f) - 0.055f);
+        rgb_out.y = (v.y < 0.0031308f) ? (12.92f * v.y) : (1.055f * prairie_pow(v.y, 1.0f / 2.4f) - 0.055f);
+        rgb_out.z = (v.z < 0.0031308f) ? (12.92f * v.z) : (1.055f * prairie_pow(v.z, 1.0f / 2.4f) - 0.055f);
     } else {
         float inv_span = 1.0f / (r.dst_max_norm - r.dst_min_norm);
         float3 v = clamp((lin - r.dst_min_norm) * inv_span, 0.0f, 1.0f);
-        rgb_out.x = silo_pow(v.x, 1.0f / 2.2f);
-        rgb_out.y = silo_pow(v.y, 1.0f / 2.2f);
-        rgb_out.z = silo_pow(v.z, 1.0f / 2.2f);
+        rgb_out.x = prairie_pow(v.x, 1.0f / 2.2f);
+        rgb_out.y = prairie_pow(v.y, 1.0f / 2.2f);
+        rgb_out.z = prairie_pow(v.z, 1.0f / 2.2f);
     }
 
     /* Output RGB -> output YCbCr [0..1] */
@@ -462,7 +462,7 @@ static inline float3 eval_from_lms10k_metal(constant SiloColorResolved &r,
     return clamp(yuv, 0.0f, 1.0f);
 }
 
-static inline float3 eval_ycbcr_metal(constant SiloColorResolved &r,
+static inline float3 eval_ycbcr_metal(constant PrairieColorResolved &r,
                                       texture3d<float, access::sample> gamut_lut,
                                       float y_in, float cb_in, float cr_in)
 {
@@ -484,13 +484,13 @@ static inline float3 eval_ycbcr_metal(constant SiloColorResolved &r,
         float3 rgb_nl = mat3_apply_c(r.yuv_to_rgb, sig) +
                         float3(r.yuv_to_rgb_offset[0], r.yuv_to_rgb_offset[1], r.yuv_to_rgb_offset[2]);
         float3 rgb10k;
-        if (r.src_trc == SILO_TRC_PQ) {
+        if (r.src_trc == PRAIRIE_TRC_PQ) {
             rgb10k = float3(
                 pq_eotf_10k(rgb_nl.x),
                 pq_eotf_10k(rgb_nl.y),
                 pq_eotf_10k(rgb_nl.z)
             );
-        } else if (r.src_trc == SILO_TRC_HLG) {
+        } else if (r.src_trc == PRAIRIE_TRC_HLG) {
             float b = r.hlg_black_lift;
             float scale_b = 1.0f - b;
             float3 v = scale_b * max(rgb_nl, float3(0.0f)) + b;
@@ -502,16 +502,16 @@ static inline float3 eval_ycbcr_metal(constant SiloColorResolved &r,
             float ys = max(r.src_luma_coeffs[0] * e.x +
                            r.src_luma_coeffs[1] * e.y +
                            r.src_luma_coeffs[2] * e.z, 0.0f);
-            float ootf = r.hlg_peak_norm * silo_pow(ys, r.hlg_gamma - 1.0f) *
-                         (SILO_SDR_WHITE_NITS / 10000.0f);
+            float ootf = r.hlg_peak_norm * prairie_pow(ys, r.hlg_gamma - 1.0f) *
+                         (PRAIRIE_SDR_WHITE_NITS / 10000.0f);
             rgb10k = e * ootf;
         } else {
-            const float sdr_to_10k = SILO_SDR_WHITE_NITS / 10000.0f;
+            const float sdr_to_10k = PRAIRIE_SDR_WHITE_NITS / 10000.0f;
             float3 v = clamp(rgb_nl, 0.0f, 1.0f);
             rgb10k = float3(
-                silo_pow(v.x, 2.4f) * sdr_to_10k,
-                silo_pow(v.y, 2.4f) * sdr_to_10k,
-                silo_pow(v.z, 2.4f) * sdr_to_10k
+                prairie_pow(v.x, 2.4f) * sdr_to_10k,
+                prairie_pow(v.y, 2.4f) * sdr_to_10k,
+                prairie_pow(v.z, 2.4f) * sdr_to_10k
             );
         }
         lms10k = mat3_apply_c(r.src_rgb_to_lms, rgb10k);
@@ -523,16 +523,16 @@ static inline float3 eval_ycbcr_metal(constant SiloColorResolved &r,
 /*
  * Kernel 0: On-GPU 48x32x256 ICh perceptual gamut 3D LUT (RGBA16Unorm)
  */
-kernel void silo_gamut_lut_gen_metal(constant SiloColorResolved &r [[buffer(0)]],
+kernel void prairie_gamut_lut_gen_metal(constant PrairieColorResolved &r [[buffer(0)]],
                                      texture3d<float, access::write> gamut_out [[texture(0)]],
                                      uint3 gid [[thread_position_in_grid]])
 {
-    if (gid.x >= SILO_GAMUT_LUT_I || gid.y >= SILO_GAMUT_LUT_C || gid.z >= SILO_GAMUT_LUT_H)
+    if (gid.x >= PRAIRIE_GAMUT_LUT_I || gid.y >= PRAIRIE_GAMUT_LUT_C || gid.z >= PRAIRIE_GAMUT_LUT_H)
         return;
 
-    float I = mix(r.gamut_min_pq, r.gamut_max_pq, float(gid.x) / float(SILO_GAMUT_LUT_I - 1));
-    float C = 0.5f * (float(gid.y) / float(SILO_GAMUT_LUT_C - 1));
-    float h = -SILO_PI + 2.0f * SILO_PI * (float(gid.z) / float(SILO_GAMUT_LUT_H - 1));
+    float I = mix(r.gamut_min_pq, r.gamut_max_pq, float(gid.x) / float(PRAIRIE_GAMUT_LUT_I - 1));
+    float C = 0.5f * (float(gid.y) / float(PRAIRIE_GAMUT_LUT_C - 1));
+    float h = -PRAIRIE_PI + 2.0f * PRAIRIE_PI * (float(gid.z) / float(PRAIRIE_GAMUT_LUT_H - 1));
 
     float3 ipt = float3(I, C * cos(h), C * sin(h));
     float maxC = eval_hue_max_c(r, h);
@@ -561,7 +561,7 @@ kernel void silo_gamut_lut_gen_metal(constant SiloColorResolved &r [[buffer(0)]]
  * Kernel 1: On-GPU 3D YCbCr LUT generator (N x N x N -> RGB10A2Unorm 3D texture)
  * Axis mapping: gid.x = Y, gid.y = Cb, gid.z = Cr.
  */
-kernel void silo_lut_gen_metal(constant SiloColorResolved &r [[buffer(0)]],
+kernel void prairie_lut_gen_metal(constant PrairieColorResolved &r [[buffer(0)]],
                                constant uint &lut_n [[buffer(1)]],
                                texture3d<half, access::write> lut_out [[texture(0)]],
                                texture3d<float, access::sample> gamut_lut [[texture(1)]],
@@ -588,12 +588,12 @@ static inline half bayer_offset(uint x, uint y)
  * Kernel 2A: 1:1 VideoToolbox IOSurface 3D-LUT apply (2x2 luma quad + 1 UV per thread).
  * Grid: (out_w / 2, out_h / 2)
  */
-kernel void silo_tonemap_apply_2x2(texture2d<float, access::read>   in_y   [[texture(0)]],
+kernel void prairie_tonemap_apply_2x2(texture2d<float, access::read>   in_y   [[texture(0)]],
                                    texture2d<float, access::sample> in_uv  [[texture(1)]],
                                    texture3d<half,  access::sample> lut3d  [[texture(2)]],
                                    texture2d<half,  access::write>  out_y  [[texture(3)]],
                                    texture2d<half,  access::write>  out_uv [[texture(4)]],
-                                   constant SiloApplyParams &p [[buffer(0)]],
+                                   constant PrairieApplyParams &p [[buffer(0)]],
                                    uint2 gid [[thread_position_in_grid]])
 {
     uint cw = p.out_w >> 1;
@@ -655,12 +655,12 @@ kernel void silo_tonemap_apply_2x2(texture2d<float, access::read>   in_y   [[tex
  * Halves grid dispatch and amortizes coordinate/scale setup on wide SIMD Apple GPUs.
  * Grid: (ceil(out_w / 4), out_h / 2)
  */
-kernel void silo_tonemap_apply_4x2(texture2d<float, access::read>   in_y   [[texture(0)]],
+kernel void prairie_tonemap_apply_4x2(texture2d<float, access::read>   in_y   [[texture(0)]],
                                    texture2d<float, access::sample> in_uv  [[texture(1)]],
                                    texture3d<half,  access::sample> lut3d  [[texture(2)]],
                                    texture2d<half,  access::write>  out_y  [[texture(3)]],
                                    texture2d<half,  access::write>  out_uv [[texture(4)]],
-                                   constant SiloApplyParams &p [[buffer(0)]],
+                                   constant PrairieApplyParams &p [[buffer(0)]],
                                    uint2 gid [[thread_position_in_grid]])
 {
     uint cx0 = gid.x << 1;
@@ -812,12 +812,12 @@ static inline float2 sample_uv_scaled(texture2d<float, access::sample> in_uv,
  * Kernel 3: Fused optional scale + 3D-LUT tone mapping (e.g. 4K P010 -> 720p NV12).
  * Grid: (out_w / 2, out_h / 2)
  */
-kernel void silo_tonemap_apply_scale(texture2d<float, access::sample> in_y   [[texture(0)]],
+kernel void prairie_tonemap_apply_scale(texture2d<float, access::sample> in_y   [[texture(0)]],
                                      texture2d<float, access::sample> in_uv  [[texture(1)]],
                                      texture3d<half,  access::sample> lut3d  [[texture(2)]],
                                      texture2d<half,  access::write>  out_y  [[texture(3)]],
                                      texture2d<half,  access::write>  out_uv [[texture(4)]],
-                                     constant SiloApplyParams &p [[buffer(0)]],
+                                     constant PrairieApplyParams &p [[buffer(0)]],
                                      uint2 gid [[thread_position_in_grid]])
 {
     uint cw = p.out_w >> 1;
@@ -902,10 +902,10 @@ static inline float mitchell_w_metal(float x)
     return 0.0f;
 }
 
-kernel void silo_mitchell_h_y_metal(
+kernel void prairie_mitchell_h_y_metal(
     texture2d<float, access::read> in_y [[texture(0)]],
     device float *dst_hy [[buffer(0)]],
-    constant SiloMitchellParams &p [[buffer(1)]],
+    constant PrairieMitchellParams &p [[buffer(1)]],
     uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= p.out_w || gid.y >= p.in_h)
@@ -933,10 +933,10 @@ kernel void silo_mitchell_h_y_metal(
         (wsum > 1e-6f) ? trunc_half((sum / wsum) * p.bit_scale) : 0.0f;
 }
 
-kernel void silo_mitchell_h_uv_metal(
+kernel void prairie_mitchell_h_uv_metal(
     texture2d<float, access::read> in_uv [[texture(0)]],
     device float2 *dst_huv [[buffer(0)]],
-    constant SiloMitchellParams &p [[buffer(1)]],
+    constant PrairieMitchellParams &p [[buffer(1)]],
     uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= p.out_w || gid.y >= p.in_ch)
@@ -965,12 +965,12 @@ kernel void silo_mitchell_h_uv_metal(
     dst_huv[size_t(gid.y) * size_t(p.out_w) + size_t(gid.x)] = trunc_half2(sum * inv);
 }
 
-kernel void silo_mitchell_v_tonemap_444_metal(
+kernel void prairie_mitchell_v_tonemap_444_metal(
     device const float *src_hy [[buffer(0)]],
     device const float2 *src_huv [[buffer(1)]],
     device float2 *dst_tm_uv [[buffer(2)]],
-    constant SiloColorResolved &r [[buffer(3)]],
-    constant SiloMitchellParams &p [[buffer(4)]],
+    constant PrairieColorResolved &r [[buffer(3)]],
+    constant PrairieMitchellParams &p [[buffer(4)]],
     texture2d<float, access::write> out_y [[texture(0)]],
     texture3d<float, access::sample> gamut_lut [[texture(1)]],
     uint2 gid [[thread_position_in_grid]])
@@ -1025,10 +1025,10 @@ kernel void silo_mitchell_v_tonemap_444_metal(
     dst_tm_uv[size_t(gid.y) * size_t(p.out_w) + size_t(gid.x)] = trunc_half2(out_yuv.yz);
 }
 
-kernel void silo_chroma_h_mitchell_420_metal(
+kernel void prairie_chroma_h_mitchell_420_metal(
     device const float2 *src_uv [[buffer(0)]],
     device float2 *dst_uv_h [[buffer(1)]],
-    constant SiloMitchellParams &p [[buffer(2)]],
+    constant PrairieMitchellParams &p [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= p.out_cw || gid.y >= p.out_h)
@@ -1054,9 +1054,9 @@ kernel void silo_chroma_h_mitchell_420_metal(
         w0 * x0 + w1 * (xm1 + xp1) + w2 * (xm2 + xp2) + w3 * (xm3 + xp3);
 }
 
-kernel void silo_chroma_v_mitchell_420_metal(
+kernel void prairie_chroma_v_mitchell_420_metal(
     device const float2 *src_uv_h [[buffer(0)]],
-    constant SiloMitchellParams &p [[buffer(1)]],
+    constant PrairieMitchellParams &p [[buffer(1)]],
     texture2d<float, access::write> out_uv [[texture(0)]],
     uint2 gid [[thread_position_in_grid]])
 {
@@ -1092,12 +1092,12 @@ kernel void silo_chroma_v_mitchell_420_metal(
 
 /* ---- Dolby Vision P5 RPU-first linear-light Mitchell scaling kernels ---- */
 
-kernel void silo_dovi_linearize_metal(
+kernel void prairie_dovi_linearize_metal(
     texture2d<float, access::read>   in_y [[texture(0)]],
     texture2d<float, access::sample> in_uv [[texture(1)]],
     device float *dst_rgb [[buffer(0)]],
-    constant SiloColorResolved &r [[buffer(1)]],
-    constant SiloMitchellParams &p [[buffer(2)]],
+    constant PrairieColorResolved &r [[buffer(1)]],
+    constant PrairieMitchellParams &p [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= p.in_w || gid.y >= p.in_h)
@@ -1125,10 +1125,10 @@ kernel void silo_dovi_linearize_metal(
     dst_rgb[2 * ps + idx] = pq_oetf_10k(rgb_lin.z);
 }
 
-kernel void silo_mitchell_h_rgb_metal(
+kernel void prairie_mitchell_h_rgb_metal(
     device const float *src_rgb [[buffer(0)]],
     device float *dst_hrgb [[buffer(1)]],
-    constant SiloMitchellParams &p [[buffer(2)]],
+    constant PrairieMitchellParams &p [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= p.out_w || gid.y >= p.in_h)
@@ -1163,11 +1163,11 @@ kernel void silo_mitchell_h_rgb_metal(
     dst_hrgb[2 * hps + dst_idx] = sb * inv;
 }
 
-kernel void silo_mitchell_v_tonemap_rgb_metal(
+kernel void prairie_mitchell_v_tonemap_rgb_metal(
     device const float *src_hrgb [[buffer(0)]],
     device float2 *dst_tm_uv [[buffer(1)]],
-    constant SiloColorResolved &r [[buffer(2)]],
-    constant SiloMitchellParams &p [[buffer(3)]],
+    constant PrairieColorResolved &r [[buffer(2)]],
+    constant PrairieMitchellParams &p [[buffer(3)]],
     texture2d<float, access::write> out_y [[texture(0)]],
     texture3d<float, access::sample> gamut_lut [[texture(1)]],
     uint2 gid [[thread_position_in_grid]])

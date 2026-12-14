@@ -1,5 +1,5 @@
 /*
- * Silo unified HDR-to-SDR color science implementation.
+ * Prairie unified HDR-to-SDR color science implementation.
  *
  * Copyright (c) 2026 Silo Contributors
  *
@@ -14,12 +14,12 @@
  *   License as published by the Free Software Foundation; either
  *   version 2.1 of the License, or (at your option) any later version.
  *
- * Modified for silo-ffmpeg in 2026.
+ * Modified for prairie-ffmpeg in 2026.
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
-#include "silo_color.h"
+#include "prairie_color.h"
 
 #include <math.h>
 #include <string.h>
@@ -131,16 +131,16 @@ static inline void mat3_apply(const float m[3][3], const float in[3], float out[
     out[2] = z;
 }
 
-static SiloPrimariesXY get_primaries_xy(SiloPrimaries p)
+static PrairiePrimariesXY get_primaries_xy(PrairiePrimaries p)
 {
     switch (p) {
-    case SILO_PRIM_BT2020:
-        return (SiloPrimariesXY){0.708f, 0.292f, 0.170f, 0.797f, 0.131f, 0.046f, 0.3127f, 0.3290f};
-    case SILO_PRIM_P3D65:
-        return (SiloPrimariesXY){0.680f, 0.320f, 0.265f, 0.690f, 0.150f, 0.060f, 0.3127f, 0.3290f};
-    case SILO_PRIM_BT709:
+    case PRAIRIE_PRIM_BT2020:
+        return (PrairiePrimariesXY){0.708f, 0.292f, 0.170f, 0.797f, 0.131f, 0.046f, 0.3127f, 0.3290f};
+    case PRAIRIE_PRIM_P3D65:
+        return (PrairiePrimariesXY){0.680f, 0.320f, 0.265f, 0.690f, 0.150f, 0.060f, 0.3127f, 0.3290f};
+    case PRAIRIE_PRIM_BT709:
     default:
-        return (SiloPrimariesXY){0.640f, 0.330f, 0.300f, 0.600f, 0.150f, 0.060f, 0.3127f, 0.3290f};
+        return (PrairiePrimariesXY){0.640f, 0.330f, 0.300f, 0.600f, 0.150f, 0.060f, 0.3127f, 0.3290f};
     }
 }
 
@@ -149,7 +149,7 @@ static inline float xy_edge_sign(float px, float py, float ax, float ay, float b
     return (px - bx) * (ay - by) - (ax - bx) * (py - by);
 }
 
-static bool primaries_xy_valid(SiloPrimariesXY p)
+static bool primaries_xy_valid(PrairiePrimariesXY p)
 {
     if (p.ry <= 1e-4f || p.gy <= 1e-4f || p.by <= 1e-4f || p.wy <= 1e-4f)
         return false;
@@ -164,7 +164,7 @@ static bool primaries_xy_valid(SiloPrimariesXY p)
     return !(has_neg && has_pos);
 }
 
-static bool primaries_xy_equal(SiloPrimariesXY a, SiloPrimariesXY b)
+static bool primaries_xy_equal(PrairiePrimariesXY a, PrairiePrimariesXY b)
 {
     return fabsf(a.rx - b.rx) < 1e-6f && fabsf(a.ry - b.ry) < 1e-6f &&
            fabsf(a.gx - b.gx) < 1e-6f && fabsf(a.gy - b.gy) < 1e-6f &&
@@ -172,7 +172,7 @@ static bool primaries_xy_equal(SiloPrimariesXY a, SiloPrimariesXY b)
            fabsf(a.wx - b.wx) < 1e-6f && fabsf(a.wy - b.wy) < 1e-6f;
 }
 
-static void compute_rgb2xyz_xy(SiloPrimariesXY p, float out[3][3])
+static void compute_rgb2xyz_xy(PrairiePrimariesXY p, float out[3][3])
 {
     double Xr = (double)p.rx / (double)p.ry, Yr = 1.0, Zr = (1.0 - (double)p.rx - (double)p.ry) / (double)p.ry;
     double Xg = (double)p.gx / (double)p.gy, Yg = 1.0, Zg = (1.0 - (double)p.gx - (double)p.gy) / (double)p.gy;
@@ -231,7 +231,7 @@ static void apply_cat16_to_d65(float swx, float swy, float m[3][3])
 }
 
 /* Matches libplacebo pl_ipt_rgb2lms (HPE D65 + 4% crosstalk + CAT16 to D65) */
-static void compute_ipt_rgb2lms_xy(SiloPrimariesXY p, float out[3][3])
+static void compute_ipt_rgb2lms_xy(PrairiePrimariesXY p, float out[3][3])
 {
     static const float hpe[3][3] = {
         { 0.40024f, 0.70760f, -0.08081f},
@@ -252,7 +252,7 @@ static void compute_ipt_rgb2lms_xy(SiloPrimariesXY p, float out[3][3])
     mat3_mul(out, tmp, rgb2xyz);
 }
 
-static void compute_ipt_rgb2lms(SiloPrimaries prim, float out[3][3])
+static void compute_ipt_rgb2lms(PrairiePrimaries prim, float out[3][3])
 {
     compute_ipt_rgb2lms_xy(get_primaries_xy(prim), out);
 }
@@ -375,9 +375,9 @@ static float compute_hue_peak_c(float hue, const float lms2rgb[3][3],
     return fmaxf(a_C, b_C);
 }
 
-static void build_perceptual_hue_table(SiloColorState *st,
-                                       SiloPrimariesXY src_prim_xy,
-                                       SiloPrimaries dst_prim,
+static void build_perceptual_hue_table(PrairieColorState *st,
+                                       PrairiePrimariesXY src_prim_xy,
+                                       PrairiePrimaries dst_prim,
                                        float dst_min_pq,
                                        float dst_max_pq)
 {
@@ -399,8 +399,8 @@ static void build_perceptual_hue_table(SiloColorState *st,
     const float min_rgb = pq_eotf_10k(dst_min_pq) - eps;
     const float max_rgb = pq_eotf_10k(dst_max_pq) + eps;
 
-    for (int i = 0; i < SILO_HUE_LUT_SIZE; i++) {
-        float hue = -((float)M_PI) + 2.0f * (float)M_PI * ((float)i / (float)(SILO_HUE_LUT_SIZE - 1));
+    for (int i = 0; i < PRAIRIE_HUE_LUT_SIZE; i++) {
+        float hue = -((float)M_PI) + 2.0f * (float)M_PI * ((float)i / (float)(PRAIRIE_HUE_LUT_SIZE - 1));
         float sc = compute_hue_peak_c(hue, src_l2r, dst_min_pq, dst_max_pq, min_rgb, max_rgb);
         float dc = compute_hue_peak_c(hue, dst_l2r, dst_min_pq, dst_max_pq, min_rgb, max_rgb);
         st->hue_max_c[i] = fmaxf(fmaxf(sc, dc), 1e-4f);
@@ -413,7 +413,7 @@ static void build_perceptual_hue_table(SiloColorState *st,
     st->cached_dst_max_pq = dst_max_pq;
 }
 
-void silo_color_state_init(SiloColorState *st)
+void prairie_color_state_init(PrairieColorState *st)
 {
     memset(st, 0, sizeof(*st));
 }
@@ -497,20 +497,20 @@ static inline float hable_eval(float x)
     return ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F;
 }
 
-static void generate_eetf_lut(float lut[SILO_EETF_LUT_SIZE],
-                              SiloTonemapCurve curve, float param,
+static void generate_eetf_lut(float lut[PRAIRIE_EETF_LUT_SIZE],
+                              PrairieTonemapCurve curve, float param,
                               float in_min_pq, float in_max_pq, float in_avg_pq,
                               float out_min_pq, float out_max_pq,
-                              const SiloHDR10PlusParams *hdr10p)
+                              const PrairieHDR10PlusParams *hdr10p)
 {
     const float in_min_nits = pq_to_nits(in_min_pq);
     const float in_max_nits = pq_to_nits(in_max_pq);
     const float out_min_nits = pq_to_nits(out_min_pq);
     const float out_max_nits = pq_to_nits(out_max_pq);
-    const float in_min_norm = in_min_nits / SILO_SDR_WHITE_NITS;
-    const float in_max_norm = in_max_nits / SILO_SDR_WHITE_NITS;
-    const float out_min_norm = out_min_nits / SILO_SDR_WHITE_NITS;
-    const float out_max_norm = out_max_nits / SILO_SDR_WHITE_NITS;
+    const float in_min_norm = in_min_nits / PRAIRIE_SDR_WHITE_NITS;
+    const float in_max_norm = in_max_nits / PRAIRIE_SDR_WHITE_NITS;
+    const float out_min_norm = out_min_nits / PRAIRIE_SDR_WHITE_NITS;
+    const float out_max_norm = out_max_nits / PRAIRIE_SDR_WHITE_NITS;
 
     const bool has_param = !isnan(param) && param != 0.0f;
 
@@ -525,7 +525,7 @@ static void generate_eetf_lut(float lut[SILO_EETF_LUT_SIZE],
     /* Precompute ST 2094-40 Bezier controls */
     float st40_P[17] = {0}, st40_Kx = 0.0f, st40_Ky = 0.0f;
     int st40_N = 2;
-    if (curve == SILO_TM_ST2094_40) {
+    if (curve == PRAIRIE_TM_ST2094_40) {
         float D = out_max_nits;
         float T;
         if (hdr10p && hdr10p->active && hdr10p->ootf_num_anchors > 0) {
@@ -577,7 +577,7 @@ static void generate_eetf_lut(float lut[SILO_EETF_LUT_SIZE],
 
     /* Precompute ST 2094-10 rational coefficients */
     float st10_c1 = 0.0f, st10_c2 = 1.0f, st10_c3 = 0.0f;
-    if (curve == SILO_TM_ST2094_10) {
+    if (curve == PRAIRIE_TM_ST2094_10) {
         float sk_pq, dk_pq;
         pick_st2094_knee_pq(in_min_pq, in_max_pq, in_avg_pq, out_min_pq, out_max_pq,
                             knee_adapt, &sk_pq, &dk_pq);
@@ -601,7 +601,7 @@ static void generate_eetf_lut(float lut[SILO_EETF_LUT_SIZE],
     /* Precompute Spline coefficients (in PQ space) */
     float sp_src_piv = 0.0f, sp_dst_piv = 0.0f;
     float sp_Pa = 0.0f, sp_Pb = 1.0f, sp_Qa = 0.0f, sp_Qb = 0.0f, sp_Qc = 1.0f;
-    if (curve == SILO_TM_SPLINE) {
+    if (curve == PRAIRIE_TM_SPLINE) {
         pick_st2094_knee_pq(in_min_pq, in_max_pq, in_avg_pq, out_min_pq, out_max_pq,
                             0.4f, &sp_src_piv, &sp_dst_piv);
         float slope = (sp_dst_piv - out_min_pq) / fmaxf(sp_src_piv - in_min_pq, 1e-6f);
@@ -620,24 +620,24 @@ static void generate_eetf_lut(float lut[SILO_EETF_LUT_SIZE],
         sp_Qc = slope;
     }
 
-    for (int i = 0; i < SILO_EETF_LUT_SIZE; i++) {
-        float u = (float)i / (float)(SILO_EETF_LUT_SIZE - 1);
+    for (int i = 0; i < PRAIRIE_EETF_LUT_SIZE; i++) {
+        float u = (float)i / (float)(PRAIRIE_EETF_LUT_SIZE - 1);
         float x_pq = mixf(in_min_pq, in_max_pq, u);
         float y_pq = x_pq;
 
         switch (curve) {
-        case SILO_TM_NONE:
-        case SILO_TM_CLIP:
+        case PRAIRIE_TM_NONE:
+        case PRAIRIE_TM_CLIP:
             y_pq = clampf(x_pq, out_min_pq, out_max_pq);
             break;
 
-        case SILO_TM_LINEAR: {
+        case PRAIRIE_TM_LINEAR: {
             float xr = (x_pq - in_min_pq) / fmaxf(in_max_pq - in_min_pq, 1e-6f);
             y_pq = mixf(out_min_pq, out_max_pq, clampf(xr * exposure, 0.0f, 1.0f));
             break;
         }
 
-        case SILO_TM_BT2390: {
+        case PRAIRIE_TM_BT2390: {
             float rng = fmaxf(in_max_pq - in_min_pq, 1e-6f);
             float minLum = (out_min_pq - in_min_pq) / rng;
             float maxLum = (out_max_pq - in_min_pq) / rng;
@@ -662,7 +662,7 @@ static void generate_eetf_lut(float lut[SILO_EETF_LUT_SIZE],
             break;
         }
 
-        case SILO_TM_SPLINE: {
+        case PRAIRIE_TM_SPLINE: {
             float dx = x_pq - sp_src_piv;
             float dy = dx > 0.0f ? ((sp_Qa * dx + sp_Qb) * dx + sp_Qc) * dx
                                  : (sp_Pa * dx + sp_Pb) * dx;
@@ -670,7 +670,7 @@ static void generate_eetf_lut(float lut[SILO_EETF_LUT_SIZE],
             break;
         }
 
-        case SILO_TM_ST2094_40: {
+        case PRAIRIE_TM_ST2094_40: {
             float xn = pq_to_nits(x_pq);
             float x = bt1886_oetf_mm(xn, in_min_nits, in_max_nits);
             x = bt1886_eotf_mm(x, 0.0f, 1.0f);
@@ -689,14 +689,14 @@ static void generate_eetf_lut(float lut[SILO_EETF_LUT_SIZE],
             break;
         }
 
-        case SILO_TM_ST2094_10: {
+        case PRAIRIE_TM_ST2094_10: {
             float xn = pq_to_nits(x_pq);
             float yn = (st10_c1 + st10_c2 * xn) / fmaxf(1.0f + st10_c3 * xn, 1e-6f);
             y_pq = nits_to_pq(yn);
             break;
         }
 
-        case SILO_TM_BT2446A: {
+        case PRAIRIE_TM_BT2446A: {
             float phdr = 1.0f + 32.0f * powf(in_max_nits / 10000.0f, 1.0f / 2.4f);
             float psdr = 1.0f + 32.0f * powf(out_max_nits / 10000.0f, 1.0f / 2.4f);
             float xn = pq_to_nits(x_pq);
@@ -715,57 +715,57 @@ static void generate_eetf_lut(float lut[SILO_EETF_LUT_SIZE],
             break;
         }
 
-        case SILO_TM_HABLE: {
+        case PRAIRIE_TM_HABLE: {
             float peak = in_max_norm / fmaxf(out_max_norm, 1e-6f);
             float sc = 1.0f / fmaxf(hable_eval(peak), 1e-6f);
-            float xn = pq_to_nits(x_pq) / SILO_SDR_WHITE_NITS;
+            float xn = pq_to_nits(x_pq) / PRAIRIE_SDR_WHITE_NITS;
             float x = bt1886_oetf_mm(xn, in_min_norm, in_max_norm);
             x = bt1886_eotf_mm(x, 0.0f, peak);
             x = sc * hable_eval(x);
             x = bt1886_oetf_mm(x, 0.0f, 1.0f);
             float yn = bt1886_eotf_mm(x, out_min_norm, out_max_norm);
-            y_pq = nits_to_pq(yn * SILO_SDR_WHITE_NITS);
+            y_pq = nits_to_pq(yn * PRAIRIE_SDR_WHITE_NITS);
             break;
         }
 
-        case SILO_TM_MOBIUS: {
+        case PRAIRIE_TM_MOBIUS: {
             float drng = fmaxf(out_max_norm - out_min_norm, 1e-6f);
             float peak = (in_max_norm - in_min_norm) / drng;
             float j = linear_knee;
             float a = -j * j * (peak - 1.0f) / fmaxf(j * j - 2.0f * j + peak, 1e-6f);
             float b = (j * j - 2.0f * j * peak + peak) / fmaxf(peak - 1.0f, 1e-6f);
             float sc = (b * b + 2.0f * b * j + j * j) / fmaxf(b - a, 1e-6f);
-            float xn = pq_to_nits(x_pq) / SILO_SDR_WHITE_NITS;
+            float xn = pq_to_nits(x_pq) / PRAIRIE_SDR_WHITE_NITS;
             float x = (xn - in_min_norm) / drng;
             x = x <= j ? x : sc * (x + a) / fmaxf(x + b, 1e-6f);
             float yn = x * drng + out_min_norm;
-            y_pq = nits_to_pq(yn * SILO_SDR_WHITE_NITS);
+            y_pq = nits_to_pq(yn * PRAIRIE_SDR_WHITE_NITS);
             break;
         }
 
-        case SILO_TM_REINHARD: {
+        case PRAIRIE_TM_REINHARD: {
             float drng = fmaxf(out_max_norm - out_min_norm, 1e-6f);
             float peak = (in_max_norm - in_min_norm) / drng;
             float offset = (1.0f - reinhard_contrast) / reinhard_contrast;
             float sc = (peak + offset) / fmaxf(peak, 1e-6f);
-            float xn = pq_to_nits(x_pq) / SILO_SDR_WHITE_NITS;
+            float xn = pq_to_nits(x_pq) / PRAIRIE_SDR_WHITE_NITS;
             float x = (xn - in_min_norm) / drng;
             x = (x / (x + offset)) * sc;
             float yn = x * drng + out_min_norm;
-            y_pq = nits_to_pq(yn * SILO_SDR_WHITE_NITS);
+            y_pq = nits_to_pq(yn * PRAIRIE_SDR_WHITE_NITS);
             break;
         }
 
-        case SILO_TM_GAMMA: {
+        case PRAIRIE_TM_GAMMA: {
             float drng = fmaxf(out_max_norm - out_min_norm, 1e-6f);
             float peak = (in_max_norm - in_min_norm) / drng;
             float cutoff = linear_knee;
             float gamma = logf(cutoff) / fminf(logf(cutoff / fmaxf(peak, cutoff + 1e-5f)), -1e-5f);
-            float xn = pq_to_nits(x_pq) / SILO_SDR_WHITE_NITS;
+            float xn = pq_to_nits(x_pq) / PRAIRIE_SDR_WHITE_NITS;
             float x = (xn - in_min_norm) / drng;
             x = x > cutoff ? powf(x / fmaxf(peak, 1e-6f), gamma) : x;
             float yn = x * drng + out_min_norm;
-            y_pq = nits_to_pq(yn * SILO_SDR_WHITE_NITS);
+            y_pq = nits_to_pq(yn * PRAIRIE_SDR_WHITE_NITS);
             break;
         }
 
@@ -789,11 +789,11 @@ static uint64_t fnv1a_hash(const void *data, size_t len)
     return h;
 }
 
-static void build_ycbcr_to_rgb(SiloMatrix mat, SiloRange range, int bit_depth,
+static void build_ycbcr_to_rgb(PrairieMatrix mat, PrairieRange range, int bit_depth,
                                float out_m[3][3], float out_c[3])
 {
     float kr = 0.2126f, kb = 0.0722f;
-    if (mat == SILO_MAT_BT2020NC) {
+    if (mat == PRAIRIE_MAT_BT2020NC) {
         kr = 0.2627f;
         kb = 0.0593f;
     }
@@ -808,7 +808,7 @@ static void build_ycbcr_to_rgb(SiloMatrix mat, SiloRange range, int bit_depth,
 
     double scale = (double)(1LL << bit_depth) / (double)((1LL << bit_depth) - 1);
     double ymin, ymax, cmid, cmax;
-    if (range == SILO_RANGE_LIMITED) {
+    if (range == PRAIRIE_RANGE_LIMITED) {
         ymin = (16.0 / 256.0) * scale;
         ymax = (235.0 / 256.0) * scale;
         cmid = (128.0 / 256.0) * scale;
@@ -834,11 +834,11 @@ static void build_ycbcr_to_rgb(SiloMatrix mat, SiloRange range, int bit_depth,
     }
 }
 
-static void build_rgb_to_ycbcr(SiloMatrix mat, SiloRange range, int bit_depth,
+static void build_rgb_to_ycbcr(PrairieMatrix mat, PrairieRange range, int bit_depth,
                                float out_m[3][3], float out_c[3])
 {
     float kr = 0.2126f, kb = 0.0722f;
-    if (mat == SILO_MAT_BT2020NC) {
+    if (mat == PRAIRIE_MAT_BT2020NC) {
         kr = 0.2627f;
         kb = 0.0593f;
     }
@@ -853,7 +853,7 @@ static void build_rgb_to_ycbcr(SiloMatrix mat, SiloRange range, int bit_depth,
 
     double maxv = (double)((1LL << bit_depth) - 1);
     double yscale, yoff, cscale, coff;
-    if (range == SILO_RANGE_LIMITED) {
+    if (range == PRAIRIE_RANGE_LIMITED) {
         double shift = (double)(1LL << (bit_depth - 8));
         yscale = (219.0 * shift) / maxv;
         yoff   = (16.0 * shift) / maxv;
@@ -877,9 +877,9 @@ static void build_rgb_to_ycbcr(SiloMatrix mat, SiloRange range, int bit_depth,
     }
 }
 
-void silo_color_resolve(SiloColorState *st,
-                        const SiloFrameColorDesc *desc,
-                        SiloColorResolved *r)
+void prairie_color_resolve(PrairieColorState *st,
+                        const PrairieFrameColorDesc *desc,
+                        PrairieColorResolved *r)
 {
     memset(r, 0, sizeof(*r));
 
@@ -889,20 +889,20 @@ void silo_color_resolve(SiloColorState *st,
      * decode via RPU reshaping + ycc_to_rgb + PQ EOTF + dovi_lms2rgb * rgb_to_lms -> BT.2020. */
     const bool dovi_ipt = dovi_active;
 
-    r->src_trc = dovi_ipt ? SILO_TRC_DOVI_IPT : desc->src_trc;
+    r->src_trc = dovi_ipt ? PRAIRIE_TRC_DOVI_IPT : desc->src_trc;
     r->src_is_dovi_ipt = dovi_ipt ? 1 : 0;
     r->dovi_active = dovi_active ? 1 : 0;
     r->gamut_mode = desc->gamut_mode;
     r->dst_trc = desc->dst_trc;
 
     /* Source container primaries (Dolby Vision always decodes to BT.2020) */
-    SiloPrimaries src_prim = dovi_ipt ? SILO_PRIM_BT2020 : desc->src_prim;
-    SiloPrimaries dst_prim = desc->dst_prim;
-    SiloPrimariesXY src_prim_xy = get_primaries_xy(src_prim);
-    SiloPrimariesXY dst_prim_xy = get_primaries_xy(dst_prim);
+    PrairiePrimaries src_prim = dovi_ipt ? PRAIRIE_PRIM_BT2020 : desc->src_prim;
+    PrairiePrimaries dst_prim = desc->dst_prim;
+    PrairiePrimariesXY src_prim_xy = get_primaries_xy(src_prim);
+    PrairiePrimariesXY dst_prim_xy = get_primaries_xy(dst_prim);
     /* Mastering display primaries (e.g. P3-D65 inside BT.2020) drive perceptual gamut
      * mapping and HDR10+ maxRGB luminance estimation, matching libplacebo src.hdr.prim. */
-    SiloPrimariesXY gamut_src_xy = (!dovi_ipt && desc->has_mdcv_primaries && primaries_xy_valid(desc->mdcv_prim))
+    PrairiePrimariesXY gamut_src_xy = (!dovi_ipt && desc->has_mdcv_primaries && primaries_xy_valid(desc->mdcv_prim))
                                  ? desc->mdcv_prim : src_prim_xy;
 
     /* LMS / IPT matrices: src_rgb_to_lms uses container primaries; src_lms_to_rgb uses gamut_src_xy */
@@ -953,7 +953,7 @@ void silo_color_resolve(SiloColorState *st,
 
     /* Tight LUT domain: pack limited-range YCbCr tightly into [0.05..0.95] (+11%/axis density),
      * while keeping full-range & Dolby Vision on [0.0..1.0]. */
-    if (!dovi_ipt && desc->src_range == SILO_RANGE_LIMITED) {
+    if (!dovi_ipt && desc->src_range == PRAIRIE_RANGE_LIMITED) {
         r->lut_min[0] = 0.05f; r->lut_max[0] = 0.95f;
         r->lut_min[1] = 0.05f; r->lut_max[1] = 0.95f;
         r->lut_min[2] = 0.05f; r->lut_max[2] = 0.95f;
@@ -972,10 +972,10 @@ void silo_color_resolve(SiloColorState *st,
                        r->rgb_to_yuv, r->rgb_to_yuv_offset);
 
     /* Destination display range (203 nits, 1000:1 contrast -> 0.203 nits black) */
-    float dst_max_nits = SILO_SDR_WHITE_NITS;
-    float dst_min_nits = SILO_SDR_WHITE_NITS / SILO_SDR_CONTRAST;
+    float dst_max_nits = PRAIRIE_SDR_WHITE_NITS;
+    float dst_min_nits = PRAIRIE_SDR_WHITE_NITS / PRAIRIE_SDR_CONTRAST;
     r->dst_max_norm = 1.0f;
-    r->dst_min_norm = 1.0f / SILO_SDR_CONTRAST;
+    r->dst_min_norm = 1.0f / PRAIRIE_SDR_CONTRAST;
 
     float lb = powf(r->dst_min_norm, 1.0f / 2.4f);
     float lw = powf(r->dst_max_norm, 1.0f / 2.4f);
@@ -992,8 +992,8 @@ void silo_color_resolve(SiloColorState *st,
     float dst_min_pq = nits_to_pq(dst_min_nits);
     float dst_max_pq = nits_to_pq(dst_max_nits);
 
-    const float hdr_min_pq = nits_to_pq(SILO_HDR_BLACK_NITS);
-    float src_min_pq = (r->src_trc == SILO_TRC_HLG) ? dst_min_pq : hdr_min_pq;
+    const float hdr_min_pq = nits_to_pq(PRAIRIE_HDR_BLACK_NITS);
+    float src_min_pq = (r->src_trc == PRAIRIE_TRC_HLG) ? dst_min_pq : hdr_min_pq;
     float src_max_pq = 0.0f;
     float src_avg_pq = 0.0f;
 
@@ -1004,7 +1004,7 @@ void silo_color_resolve(SiloColorState *st,
         float static_max_nits = desc->mdcv_max_nits > 0.0f ? desc->mdcv_max_nits : desc->max_cll_nits;
         if (static_max_nits > 0.0f)
             src_max_pq = nits_to_pq(static_max_nits);
-        if (desc->mdcv_min_nits > 0.0f && r->src_trc != SILO_TRC_PQ && !dovi_ipt)
+        if (desc->mdcv_min_nits > 0.0f && r->src_trc != PRAIRIE_TRC_PQ && !dovi_ipt)
             src_min_pq = nits_to_pq(desc->mdcv_min_nits);
 
         /* 2. HDR10+ dynamic metadata */
@@ -1037,16 +1037,16 @@ void silo_color_resolve(SiloColorState *st,
     if (src_max_pq <= hdr_min_pq || src_max_pq > 1.0f)
         src_max_pq = 0.0f;
     if (src_max_pq <= 0.0f) {
-        if (r->src_trc == SILO_TRC_HLG)
-            src_max_pq = nits_to_pq(SILO_HLG_PEAK_NITS);
-        else if (r->src_trc == SILO_TRC_PQ || dovi_ipt)
+        if (r->src_trc == PRAIRIE_TRC_HLG)
+            src_max_pq = nits_to_pq(PRAIRIE_HLG_PEAK_NITS);
+        else if (r->src_trc == PRAIRIE_TRC_PQ || dovi_ipt)
             src_max_pq = nits_to_pq(10000.0f);
         else
-            src_max_pq = nits_to_pq(SILO_SDR_WHITE_NITS);
+            src_max_pq = nits_to_pq(PRAIRIE_SDR_WHITE_NITS);
     }
 
     /* PQ & DV always scale down to absolute black */
-    if (r->src_trc == SILO_TRC_PQ || dovi_ipt)
+    if (r->src_trc == PRAIRIE_TRC_PQ || dovi_ipt)
         src_min_pq = hdr_min_pq;
 
     /* Constrain input peak >= SDR white */
@@ -1055,10 +1055,10 @@ void silo_color_resolve(SiloColorState *st,
         src_avg_pq = clampf(src_avg_pq, src_min_pq, src_max_pq);
 
     /* HLG system gamma & black lift (exact BT.2100 / libplacebo) */
-    float hlg_peak_nits = (r->src_trc == SILO_TRC_HLG) ? pq_to_nits(src_max_pq) : SILO_HLG_PEAK_NITS;
-    r->hlg_peak_norm = hlg_peak_nits / SILO_SDR_WHITE_NITS;
-    r->hlg_gamma = fmaxf(1.2f + 0.42f * log10f(fmaxf(hlg_peak_nits / SILO_HLG_PEAK_NITS, 1e-4f)), 1.0f);
-    float hlg_min_norm = pq_to_nits(src_min_pq) / SILO_SDR_WHITE_NITS;
+    float hlg_peak_nits = (r->src_trc == PRAIRIE_TRC_HLG) ? pq_to_nits(src_max_pq) : PRAIRIE_HLG_PEAK_NITS;
+    r->hlg_peak_norm = hlg_peak_nits / PRAIRIE_SDR_WHITE_NITS;
+    r->hlg_gamma = fmaxf(1.2f + 0.42f * log10f(fmaxf(hlg_peak_nits / PRAIRIE_HLG_PEAK_NITS, 1e-4f)), 1.0f);
+    float hlg_min_norm = pq_to_nits(src_min_pq) / PRAIRIE_SDR_WHITE_NITS;
     r->hlg_black_lift = sqrtf(3.0f * powf(fmaxf(hlg_min_norm / fmaxf(r->hlg_peak_norm, 1e-6f), 0.0f),
                                           1.0f / r->hlg_gamma));
 
@@ -1070,8 +1070,8 @@ void silo_color_resolve(SiloColorState *st,
     r->tm_lut_scale = 1.0f / lut_range;
     r->tm_lut_offset = -src_min_pq / lut_range;
 
-    r->need_tone_map = (desc->curve != SILO_TM_NONE) && (src_max_pq > dst_max_pq + 1e-4f || fabsf(src_min_pq - dst_min_pq) > 1e-4f);
-    r->need_gamut_map = (desc->gamut_mode != SILO_GAMUT_CLIP) && !primaries_xy_equal(gamut_src_xy, dst_prim_xy);
+    r->need_tone_map = (desc->curve != PRAIRIE_TM_NONE) && (src_max_pq > dst_max_pq + 1e-4f || fabsf(src_min_pq - dst_min_pq) > 1e-4f);
+    r->need_gamut_map = (desc->gamut_mode != PRAIRIE_GAMUT_CLIP) && !primaries_xy_equal(gamut_src_xy, dst_prim_xy);
 
     if (r->need_tone_map) {
         generate_eetf_lut(r->eetf_lut, desc->curve, desc->curve_param,
@@ -1079,8 +1079,8 @@ void silo_color_resolve(SiloColorState *st,
                           dst_min_pq, dst_max_pq,
                           desc->apply_hdr10p ? &desc->hdr10p : NULL);
     } else {
-        for (int i = 0; i < SILO_EETF_LUT_SIZE; i++) {
-            float u = (float)i / (float)(SILO_EETF_LUT_SIZE - 1);
+        for (int i = 0; i < PRAIRIE_EETF_LUT_SIZE; i++) {
+            float u = (float)i / (float)(PRAIRIE_EETF_LUT_SIZE - 1);
             r->eetf_lut[i] = mixf(src_min_pq, src_max_pq, u);
         }
     }
@@ -1103,33 +1103,33 @@ void silo_color_resolve(SiloColorState *st,
     r->hash = fnv1a_hash((const uint8_t *)r + sizeof(r->hash), sizeof(*r) - sizeof(r->hash));
 }
 
-uint64_t silo_color_rehash(SiloColorResolved *r)
+uint64_t prairie_color_rehash(PrairieColorResolved *r)
 {
     r->_pad = 0;
     r->hash = fnv1a_hash((const uint8_t *)r + sizeof(r->hash), sizeof(*r) - sizeof(r->hash));
     return r->hash;
 }
 
-static inline float eval_eetf_lut(const SiloColorResolved *r, float x_pq)
+static inline float eval_eetf_lut(const PrairieColorResolved *r, float x_pq)
 {
     float u = clampf(x_pq * r->tm_lut_scale + r->tm_lut_offset, 0.0f, 1.0f);
-    float f = u * (float)(SILO_EETF_LUT_SIZE - 1);
+    float f = u * (float)(PRAIRIE_EETF_LUT_SIZE - 1);
     int idx = (int)f;
-    if (idx >= SILO_EETF_LUT_SIZE - 1)
-        return r->eetf_lut[SILO_EETF_LUT_SIZE - 1];
+    if (idx >= PRAIRIE_EETF_LUT_SIZE - 1)
+        return r->eetf_lut[PRAIRIE_EETF_LUT_SIZE - 1];
     float frac = f - (float)idx;
     return mixf(r->eetf_lut[idx], r->eetf_lut[idx + 1], frac);
 }
 
-static inline float eval_hue_max_c(const SiloColorResolved *r, float hue)
+static inline float eval_hue_max_c(const PrairieColorResolved *r, float hue)
 {
     /* hue in [-pi, pi] */
     float u = hue * (0.5f / (float)M_PI) + 0.5f;
     u = u - floorf(u);
-    float f = u * (float)(SILO_HUE_LUT_SIZE - 1);
+    float f = u * (float)(PRAIRIE_HUE_LUT_SIZE - 1);
     int idx = (int)f;
-    if (idx >= SILO_HUE_LUT_SIZE - 1)
-        return r->hue_max_c[SILO_HUE_LUT_SIZE - 1];
+    if (idx >= PRAIRIE_HUE_LUT_SIZE - 1)
+        return r->hue_max_c[PRAIRIE_HUE_LUT_SIZE - 1];
     float frac = f - (float)idx;
     return mixf(r->hue_max_c[idx], r->hue_max_c[idx + 1], frac);
 }
@@ -1148,7 +1148,7 @@ static inline float softclip_val(float value, float source, float target, float 
     return sc * (x + a) / fmaxf(x + b, 1e-6f) * target;
 }
 
-static void eval_dovi_reshape(const SiloDoviParams *dv, float sig[3])
+static void eval_dovi_reshape(const PrairieDoviParams *dv, float sig[3])
 {
     float in[3] = {
         clampf(sig[0], 0.0f, 1.0f),
@@ -1156,7 +1156,7 @@ static void eval_dovi_reshape(const SiloDoviParams *dv, float sig[3])
         clampf(sig[2], 0.0f, 1.0f),
     };
     for (int c = 0; c < 3; c++) {
-        const SiloDoviComp *comp = &dv->comp[c];
+        const PrairieDoviComp *comp = &dv->comp[c];
         if (comp->num_pivots < 2) {
             sig[c] = in[c];
             continue;
@@ -1192,7 +1192,7 @@ static void eval_dovi_reshape(const SiloDoviParams *dv, float sig[3])
     }
 }
 
-void silo_color_eval_ycbcr(const SiloColorResolved *r,
+void prairie_color_eval_ycbcr(const PrairieColorResolved *r,
                            float y_in, float cb_in, float cr_in,
                            float *y_out, float *cb_out, float *cr_out)
 {
@@ -1229,11 +1229,11 @@ void silo_color_eval_ycbcr(const SiloColorResolved *r,
         rgb_nl[2] += r->yuv_to_rgb_offset[2];
 
         float rgb10k[3];
-        if (r->src_trc == SILO_TRC_PQ) {
+        if (r->src_trc == PRAIRIE_TRC_PQ) {
             rgb10k[0] = pq_eotf_10k(rgb_nl[0]);
             rgb10k[1] = pq_eotf_10k(rgb_nl[1]);
             rgb10k[2] = pq_eotf_10k(rgb_nl[2]);
-        } else if (r->src_trc == SILO_TRC_HLG) {
+        } else if (r->src_trc == PRAIRIE_TRC_HLG) {
             /* ITU-R BT.2100 HLG OETF^-1 + scene-referred OOTF */
             const float b = r->hlg_black_lift;
             const float scale_b = 1.0f - b;
@@ -1249,13 +1249,13 @@ void silo_color_eval_ycbcr(const SiloColorResolved *r,
             float ys = fmaxf(r->src_luma_coeffs[0] * e[0] +
                              r->src_luma_coeffs[1] * e[1] +
                              r->src_luma_coeffs[2] * e[2], 0.0f);
-            float ootf = r->hlg_peak_norm * powf(ys, r->hlg_gamma - 1.0f) * (SILO_SDR_WHITE_NITS / 10000.0f);
+            float ootf = r->hlg_peak_norm * powf(ys, r->hlg_gamma - 1.0f) * (PRAIRIE_SDR_WHITE_NITS / 10000.0f);
             rgb10k[0] = e[0] * ootf;
             rgb10k[1] = e[1] * ootf;
             rgb10k[2] = e[2] * ootf;
         } else {
             /* BT.709 / SDR input -> 10k-normalized */
-            const float sdr_to_10k = SILO_SDR_WHITE_NITS / 10000.0f;
+            const float sdr_to_10k = PRAIRIE_SDR_WHITE_NITS / 10000.0f;
             for (int c = 0; c < 3; c++) {
                 float v = clampf(rgb_nl[c], 0.0f, 1.0f);
                 rgb10k[c] = powf(v, 2.4f) * sdr_to_10k;
@@ -1292,7 +1292,7 @@ void silo_color_eval_ycbcr(const SiloColorResolved *r,
 
     /* Perceptual gamut mapping (matches libplacebo pl_gamut_map_perceptual) */
     float dst_rgb10k[3];
-    if (r->need_gamut_map && r->gamut_mode == SILO_GAMUT_PERCEPTUAL) {
+    if (r->need_gamut_map && r->gamut_mode == PRAIRIE_GAMUT_PERCEPTUAL) {
         float C = sqrtf(ipt[1] * ipt[1] + ipt[2] * ipt[2]);
         float h = atan2f(ipt[2], ipt[1]);
         float maxC = eval_hue_max_c(r, h);
@@ -1318,18 +1318,18 @@ void silo_color_eval_ycbcr(const SiloColorResolved *r,
     }
 
     /* Rescale from 10k-normalized -> SDR-white-normalized [0..1] */
-    const float k10k_to_sdr = 10000.0f / SILO_SDR_WHITE_NITS;
+    const float k10k_to_sdr = 10000.0f / PRAIRIE_SDR_WHITE_NITS;
     float rgb_out[3];
     for (int c = 0; c < 3; c++) {
         float lin = dst_rgb10k[c] * k10k_to_sdr;
-        if (r->dst_trc == SILO_OUT_TRC_BT1886) {
+        if (r->dst_trc == PRAIRIE_OUT_TRC_BT1886) {
             /* Matches libplacebo PL_COLOR_TRC_BT_1886 (black-scaled) */
             float v = clampf(lin, 0.0f, 1.0f);
             rgb_out[c] = clampf(powf(v * r->bt1886_inv_a, 1.0f / 2.4f) - r->bt1886_b, 0.0f, 1.0f);
-        } else if (r->dst_trc == SILO_OUT_TRC_BT709) {
+        } else if (r->dst_trc == PRAIRIE_OUT_TRC_BT709) {
             float v = clampf((lin - r->dst_min_norm) / (r->dst_max_norm - r->dst_min_norm), 0.0f, 1.0f);
             rgb_out[c] = (v < 0.018f) ? (4.5f * v) : (1.099f * powf(v, 0.45f) - 0.099f);
-        } else if (r->dst_trc == SILO_OUT_TRC_SRGB) {
+        } else if (r->dst_trc == PRAIRIE_OUT_TRC_SRGB) {
             float v = clampf((lin - r->dst_min_norm) / (r->dst_max_norm - r->dst_min_norm), 0.0f, 1.0f);
             rgb_out[c] = (v < 0.0031308f) ? (12.92f * v) : (1.055f * powf(v, 1.0f / 2.4f) - 0.055f);
         } else {
@@ -1346,7 +1346,7 @@ void silo_color_eval_ycbcr(const SiloColorResolved *r,
     *cr_out = clampf(yuv[2] + r->rgb_to_yuv_offset[2], 0.0f, 1.0f);
 }
 
-uint16_t silo_float_to_f16(float f)
+uint16_t prairie_float_to_f16(float f)
 {
     uint32_t x;
     memcpy(&x, &f, sizeof(x));
@@ -1374,7 +1374,7 @@ uint16_t silo_float_to_f16(float f)
     return (uint16_t)(sign | ((uint32_t)exp << 10) | (rounded >> 13));
 }
 
-void silo_color_build_lut3d_f32_slice(const SiloColorResolved *r,
+void prairie_color_build_lut3d_f32_slice(const PrairieColorResolved *r,
                                       int ny, int nc, int y_start, int y_end,
                                       float *out_rgba)
 {
@@ -1390,7 +1390,7 @@ void silo_color_build_lut3d_f32_slice(const SiloColorResolved *r,
             for (int icb = 0; icb < nc; icb++) {
                 float cb = cb0 + ((float)icb * inv_c) * cb_span;
                 float oy, ocb, ocr;
-                silo_color_eval_ycbcr(r, y, cb, cr, &oy, &ocb, &ocr);
+                prairie_color_eval_ycbcr(r, y, cb, cr, &oy, &ocb, &ocr);
                 size_t idx = ((size_t)(iy * nc + icr) * (size_t)nc + (size_t)icb) * 4;
                 out_rgba[idx + 0] = oy;
                 out_rgba[idx + 1] = ocb;
@@ -1401,13 +1401,13 @@ void silo_color_build_lut3d_f32_slice(const SiloColorResolved *r,
     }
 }
 
-void silo_color_build_lut3d_f32(const SiloColorResolved *r,
+void prairie_color_build_lut3d_f32(const PrairieColorResolved *r,
                                 int ny, int nc, float *out_rgba)
 {
-    silo_color_build_lut3d_f32_slice(r, ny, nc, 0, ny, out_rgba);
+    prairie_color_build_lut3d_f32_slice(r, ny, nc, 0, ny, out_rgba);
 }
 
-void silo_color_build_lut3d_f16(const SiloColorResolved *r,
+void prairie_color_build_lut3d_f16(const PrairieColorResolved *r,
                                 int ny, int nc, uint16_t *out_rgba16f)
 {
     const float inv_y = 1.0f / (float)(ny - 1);
@@ -1422,18 +1422,18 @@ void silo_color_build_lut3d_f16(const SiloColorResolved *r,
             for (int icb = 0; icb < nc; icb++) {
                 float cb = cb0 + ((float)icb * inv_c) * cb_span;
                 float oy, ocb, ocr;
-                silo_color_eval_ycbcr(r, y, cb, cr, &oy, &ocb, &ocr);
+                prairie_color_eval_ycbcr(r, y, cb, cr, &oy, &ocb, &ocr);
                 size_t idx = ((size_t)(iy * nc + icr) * (size_t)nc + (size_t)icb) * 4;
-                out_rgba16f[idx + 0] = silo_float_to_f16(oy);
-                out_rgba16f[idx + 1] = silo_float_to_f16(ocb);
-                out_rgba16f[idx + 2] = silo_float_to_f16(ocr);
+                out_rgba16f[idx + 0] = prairie_float_to_f16(oy);
+                out_rgba16f[idx + 1] = prairie_float_to_f16(ocb);
+                out_rgba16f[idx + 2] = prairie_float_to_f16(ocr);
                 out_rgba16f[idx + 3] = 0;
             }
         }
     }
 }
 
-void silo_color_build_lut3d_u16_slice(const SiloColorResolved *r,
+void prairie_color_build_lut3d_u16_slice(const PrairieColorResolved *r,
                                       int ny, int nc, int y_start, int y_end,
                                       uint16_t *out_rgba16)
 {
@@ -1449,7 +1449,7 @@ void silo_color_build_lut3d_u16_slice(const SiloColorResolved *r,
             for (int icb = 0; icb < nc; icb++) {
                 float cb = cb0 + ((float)icb * inv_c) * cb_span;
                 float oy, ocb, ocr;
-                silo_color_eval_ycbcr(r, y, cb, cr, &oy, &ocb, &ocr);
+                prairie_color_eval_ycbcr(r, y, cb, cr, &oy, &ocb, &ocr);
                 size_t idx = ((size_t)(iy * nc + icr) * (size_t)nc + (size_t)icb) * 4;
                 out_rgba16[idx + 0] = (uint16_t)(clampf(oy, 0.0f, 1.0f) * 32767.0f + 0.5f);
                 out_rgba16[idx + 1] = (uint16_t)(clampf(ocb, 0.0f, 1.0f) * 32767.0f + 0.5f);
@@ -1460,8 +1460,8 @@ void silo_color_build_lut3d_u16_slice(const SiloColorResolved *r,
     }
 }
 
-void silo_color_build_lut3d_u16(const SiloColorResolved *r,
+void prairie_color_build_lut3d_u16(const PrairieColorResolved *r,
                                 int ny, int nc, uint16_t *out_rgba16)
 {
-    silo_color_build_lut3d_u16_slice(r, ny, nc, 0, ny, out_rgba16);
+    prairie_color_build_lut3d_u16_slice(r, ny, nc, 0, ny, out_rgba16);
 }

@@ -1,5 +1,5 @@
 /*
- * Standalone accuracy & LUT-size validation harness for silo_color.
+ * Standalone accuracy & LUT-size validation harness for prairie_color.
  * Reads raw 4K yuv420p10le frame(s), applies exact eval or 3D LUT (trilinear / tetrahedral),
  * writes raw 8-bit yuv420p for exact PSNR/SSIM scoring against libplacebo.
  *
@@ -7,7 +7,7 @@
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 #define _POSIX_C_SOURCE 200809L
-#include "../src/libavfilter/silo_color.h"
+#include "../src/libavfilter/prairie_color.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -138,32 +138,32 @@ int main(int argc, char **argv)
     }
     fclose(fi);
 
-    SiloColorState st;
-    silo_color_state_init(&st);
-    SiloFrameColorDesc desc;
+    PrairieColorState st;
+    prairie_color_state_init(&st);
+    PrairieFrameColorDesc desc;
     memset(&desc, 0, sizeof(desc));
-    desc.src_trc = strcmp(trc_s, "hlg") == 0 ? SILO_TRC_HLG : SILO_TRC_PQ;
-    desc.src_prim = SILO_PRIM_BT2020;
-    desc.src_matrix = SILO_MAT_BT2020NC;
-    desc.src_range = SILO_RANGE_LIMITED;
+    desc.src_trc = strcmp(trc_s, "hlg") == 0 ? PRAIRIE_TRC_HLG : PRAIRIE_TRC_PQ;
+    desc.src_prim = PRAIRIE_PRIM_BT2020;
+    desc.src_matrix = PRAIRIE_MAT_BT2020NC;
+    desc.src_range = PRAIRIE_RANGE_LIMITED;
     desc.src_bit_depth = 10;
-    desc.dst_prim = SILO_PRIM_BT709;
-    desc.dst_trc = SILO_OUT_TRC_BT1886;
-    desc.dst_matrix = SILO_MAT_BT709;
-    desc.dst_range = SILO_RANGE_LIMITED;
-    desc.curve = SILO_TM_BT2390;
-    desc.gamut_mode = SILO_GAMUT_PERCEPTUAL;
+    desc.dst_prim = PRAIRIE_PRIM_BT709;
+    desc.dst_trc = PRAIRIE_OUT_TRC_BT1886;
+    desc.dst_matrix = PRAIRIE_MAT_BT709;
+    desc.dst_range = PRAIRIE_RANGE_LIMITED;
+    desc.curve = PRAIRIE_TM_BT2390;
+    desc.gamut_mode = PRAIRIE_GAMUT_PERCEPTUAL;
     desc.curve_param = NAN;
     desc.mdcv_max_nits = peak_nits;
 
-    SiloColorResolved r;
+    PrairieColorResolved r;
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    silo_color_resolve(&st, &desc, &r);
+    prairie_color_resolve(&st, &desc, &r);
     float *lut = NULL;
     if (strcmp(mode, "exact") != 0) {
         lut = malloc((size_t)ny * nc * nc * 4 * sizeof(float));
-        silo_color_build_lut3d_f32(&r, ny, nc, lut);
+        prairie_color_build_lut3d_f32(&r, ny, nc, lut);
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double lut_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) * 1e-6;
@@ -209,7 +209,7 @@ int main(int argc, char **argv)
                 float cbt = uc[q] * r.lut_scale[1] + r.lut_offset[1];
                 float crt = vc[q] * r.lut_scale[2] + r.lut_offset[2];
                 if (strcmp(mode, "exact") == 0)
-                    silo_color_eval_ycbcr(&r, y_in, uc[q], vc[q], &oy, &ocb, &ocr);
+                    prairie_color_eval_ycbcr(&r, y_in, uc[q], vc[q], &oy, &ocb, &ocr);
                 else if (strcmp(mode, "tri") == 0)
                     sample_lut3d_trilinear(lut, ny, nc, yt, cbt, crt, &oy, &ocb, &ocr);
                 else

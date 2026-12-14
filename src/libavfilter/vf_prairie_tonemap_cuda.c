@@ -1,7 +1,7 @@
 /*
- * Silo high-speed CUDA HDR-to-SDR tone-mapping and fused scaling filter.
+ * Prairie high-speed CUDA HDR-to-SDR tone-mapping and fused scaling filter.
  *
- * Uses the shared Silo unified color science core (silo_color.h/.c) with:
+ * Uses the shared Prairie unified color science core (prairie_color.h/.c) with:
  *   - Asynchronous on-GPU 3D LUT generation (zero CPU-GPU stalls)
  *   - 32-bit Linear-Residual RGBA8 3D LUT (17-bit luma via R+A residual +
  *     C-infinity algebraic-companded Cb/Cr) for high/fast presets at full
@@ -22,10 +22,10 @@
 
 #ifdef _WIN32
 #include <windows.h>
-#define SILO_CUDA_SYM(lib, sym) ((void *)GetProcAddress((HMODULE)(lib), (sym)))
+#define PRAIRIE_CUDA_SYM(lib, sym) ((void *)GetProcAddress((HMODULE)(lib), (sym)))
 #else
 #include <dlfcn.h>
-#define SILO_CUDA_SYM(lib, sym) dlsym((lib), (sym))
+#define PRAIRIE_CUDA_SYM(lib, sym) dlsym((lib), (sym))
 #endif
 
 #include "libavutil/avassert.h"
@@ -43,17 +43,17 @@
 #include "cuda/load_helper.h"
 #include "filters.h"
 #include "formats.h"
-#include "silo_color.h"
-#include "silo_ff_common.h"
+#include "prairie_color.h"
+#include "prairie_ff_common.h"
 #include "video.h"
 
-#define SILO_LUT_CACHE_SLOTS 16
-#define SILO_RAW_CACHE_SLOTS 32
+#define PRAIRIE_LUT_CACHE_SLOTS 16
+#define PRAIRIE_RAW_CACHE_SLOTS 32
 
-#define SILO_FMT_P010    0
-#define SILO_FMT_P016    1
-#define SILO_FMT_NV12    2
-#define SILO_FMT_YUV420P 3
+#define PRAIRIE_FMT_P010    0
+#define PRAIRIE_FMT_P016    1
+#define PRAIRIE_FMT_NV12    2
+#define PRAIRIE_FMT_YUV420P 3
 
 #define DIV_UP(a, b) (((a) + (b) - 1) / (b))
 #define CHECK_CU(x)  FF_CUDA_CHECK_DL(ctx, s->hwctx->internal->cuda_dl, x)
@@ -74,7 +74,7 @@ static const enum AVPixelFormat supported_out_formats[] = {
     AV_PIX_FMT_YUV420P,
 };
 
-typedef struct SiloLutSlot {
+typedef struct PrairieLutSlot {
     int valid;
     uint64_t hash;
     uint64_t last_used;
@@ -90,9 +90,9 @@ typedef struct SiloLutSlot {
     CUdeviceptr d_params;
     float tex_scale[3];
     float tex_offset[3];
-} SiloLutSlot;
+} PrairieLutSlot;
 
-typedef struct SiloRawMetaEntry {
+typedef struct PrairieRawMetaEntry {
     int valid;
     uint64_t props_key;
     AVBufferRef *pinned_buf[4];   /* mdcv, cll, dhp, dovi */
@@ -102,12 +102,12 @@ typedef struct SiloRawMetaEntry {
     uint64_t content_hi;
     uint64_t lut_hash;
     int slot_idx;
-} SiloRawMetaEntry;
+} PrairieRawMetaEntry;
 
-typedef struct SiloTonemapCUDAContext {
+typedef struct PrairieTonemapCUDAContext {
     const AVClass *class;
 
-    SiloTonemapOptions opt;
+    PrairieTonemapOptions opt;
     char *format_str;
 
     AVCUDADeviceContext *hwctx;
@@ -177,14 +177,14 @@ typedef struct SiloTonemapCUDAContext {
     tcuSurfObjectCreate  *cuSurfObjectCreate;
     tcuSurfObjectDestroy *cuSurfObjectDestroy;
 
-    SiloColorState color_state;
-    SiloLutSlot lut_cache[SILO_LUT_CACHE_SLOTS];
+    PrairieColorState color_state;
+    PrairieLutSlot lut_cache[PRAIRIE_LUT_CACHE_SLOTS];
     uint64_t lru_clock;
 
-    SiloRawMetaEntry raw_cache[SILO_RAW_CACHE_SLOTS];
+    PrairieRawMetaEntry raw_cache[PRAIRIE_RAW_CACHE_SLOTS];
     int raw_cache_next;
     int last_raw_idx;
-} SiloTonemapCUDAContext;
+} PrairieTonemapCUDAContext;
 
 static int format_in_list(enum AVPixelFormat fmt, const enum AVPixelFormat *list, int count)
 {
@@ -194,13 +194,13 @@ static int format_in_list(enum AVPixelFormat fmt, const enum AVPixelFormat *list
     return 0;
 }
 
-static int pixfmt_to_silo_id(enum AVPixelFormat fmt)
+static int pixfmt_to_prairie_id(enum AVPixelFormat fmt)
 {
     switch (fmt) {
-    case AV_PIX_FMT_P010:    return SILO_FMT_P010;
-    case AV_PIX_FMT_P016:    return SILO_FMT_P016;
-    case AV_PIX_FMT_NV12:    return SILO_FMT_NV12;
-    case AV_PIX_FMT_YUV420P: return SILO_FMT_YUV420P;
+    case AV_PIX_FMT_P010:    return PRAIRIE_FMT_P010;
+    case AV_PIX_FMT_P016:    return PRAIRIE_FMT_P016;
+    case AV_PIX_FMT_NV12:    return PRAIRIE_FMT_NV12;
+    case AV_PIX_FMT_YUV420P: return PRAIRIE_FMT_YUV420P;
     default:                 return -1;
     }
 }
@@ -230,7 +230,7 @@ static void hash_bytes_128(uint64_t *h0, uint64_t *h1, const uint8_t *p, size_t 
     }
 }
 
-static inline void collect_hdr_side_data(const AVFrame *in, const SiloTonemapOptions *opt,
+static inline void collect_hdr_side_data(const AVFrame *in, const PrairieTonemapOptions *opt,
                                          const AVFrameSideData *sds[4])
 {
     sds[0] = sds[1] = sds[2] = sds[3] = NULL;
@@ -255,7 +255,7 @@ static inline void collect_hdr_side_data(const AVFrame *in, const SiloTonemapOpt
     }
 }
 
-static inline int raw_entry_ptr_matches(const SiloRawMetaEntry *e, uint64_t props_key,
+static inline int raw_entry_ptr_matches(const PrairieRawMetaEntry *e, uint64_t props_key,
                                         const AVFrameSideData *sds[4])
 {
     if (!e->valid || e->props_key != props_key)
@@ -292,7 +292,7 @@ static void compute_content_hash(uint64_t props_key, const AVFrameSideData *sds[
     *out_hi = h1;
 }
 
-static void clear_raw_entry(SiloRawMetaEntry *e)
+static void clear_raw_entry(PrairieRawMetaEntry *e)
 {
     for (int k = 0; k < 4; k++) {
         av_buffer_unref(&e->pinned_buf[k]);
@@ -306,7 +306,7 @@ static void free_mitchell_tables(AVFilterContext *ctx);
 
 static void free_scale_buffers(AVFilterContext *ctx)
 {
-    SiloTonemapCUDAContext *s = ctx->priv;
+    PrairieTonemapCUDAContext *s = ctx->priv;
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
 
     free_mitchell_tables(ctx);
@@ -336,8 +336,8 @@ static void free_scale_buffers(AVFilterContext *ctx)
 
 /* ---- Host-built Mitchell weight tables for the table-driven kernels ---- */
 
-#define SILO_TAB_CHROMA_TAPS 8
-#define SILO_TAB_ROWS        4   /* must match the kernels */
+#define PRAIRIE_TAB_CHROMA_TAPS 8
+#define PRAIRIE_TAB_ROWS        4   /* must match the kernels */
 
 static float host_triangle_w(float x)
 {
@@ -389,7 +389,7 @@ static int build_mitchell_table(int in_len, int out_len, float shift, int tp, fl
 
 static void free_mitchell_tables(AVFilterContext *ctx)
 {
-    SiloTonemapCUDAContext *s = ctx->priv;
+    PrairieTonemapCUDAContext *s = ctx->priv;
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
 
     for (int i = 0; i < 4; i++) {
@@ -406,7 +406,7 @@ static void free_mitchell_tables(AVFilterContext *ctx)
 /* Luma tables are fixed per configuration. Unsupported ratios leave tab_tp at 0 (generic kernels). */
 static int setup_mitchell_tables(AVFilterContext *ctx)
 {
-    SiloTonemapCUDAContext *s = ctx->priv;
+    PrairieTonemapCUDAContext *s = ctx->priv;
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
     const int in_len[4]  = { s->in_w, s->in_h, (s->in_w + 1) >> 1, (s->in_h + 1) >> 1 };
     const int out_len[4] = { s->out_w, s->out_h, s->out_w, s->out_h };
@@ -424,7 +424,7 @@ static int setup_mitchell_tables(AVFilterContext *ctx)
         return 0;
 
     for (int i = 0; i < 4; i++) {
-        const int row = ((i < 2) ? tp : SILO_TAB_CHROMA_TAPS) + 1;
+        const int row = ((i < 2) ? tp : PRAIRIE_TAB_CHROMA_TAPS) + 1;
         const size_t bytes = (size_t)out_len[i] * (size_t)row * sizeof(float);
         s->tab_host[i] = av_malloc(bytes);
         if (!s->tab_host[i]) {
@@ -453,7 +453,7 @@ static int setup_mitchell_tables(AVFilterContext *ctx)
 /* Chroma tables depend on the frame's chroma siting. Returns 1 when usable, 0 to use the generic kernels. */
 static int ensure_mitchell_chroma_tables(AVFilterContext *ctx, float shift_x, float shift_y)
 {
-    SiloTonemapCUDAContext *s = ctx->priv;
+    PrairieTonemapCUDAContext *s = ctx->priv;
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
     const int in_cw = (s->in_w + 1) >> 1, in_ch = (s->in_h + 1) >> 1;
 
@@ -462,15 +462,15 @@ static int ensure_mitchell_chroma_tables(AVFilterContext *ctx, float shift_x, fl
     if (s->tab_chroma_ok && s->tab_shift_x == shift_x && s->tab_shift_y == shift_y)
         return 1;
     s->tab_chroma_ok = 0;
-    if (build_mitchell_table(in_cw, s->out_w, shift_x, 0, NULL, s->balanced) > SILO_TAB_CHROMA_TAPS ||
-        build_mitchell_table(in_ch, s->out_h, shift_y, 0, NULL, s->balanced) > SILO_TAB_CHROMA_TAPS)
+    if (build_mitchell_table(in_cw, s->out_w, shift_x, 0, NULL, s->balanced) > PRAIRIE_TAB_CHROMA_TAPS ||
+        build_mitchell_table(in_ch, s->out_h, shift_y, 0, NULL, s->balanced) > PRAIRIE_TAB_CHROMA_TAPS)
         return 0;
-    build_mitchell_table(in_cw, s->out_w, shift_x, SILO_TAB_CHROMA_TAPS, s->tab_host[2], s->balanced);
-    build_mitchell_table(in_ch, s->out_h, shift_y, SILO_TAB_CHROMA_TAPS, s->tab_host[3], s->balanced);
+    build_mitchell_table(in_cw, s->out_w, shift_x, PRAIRIE_TAB_CHROMA_TAPS, s->tab_host[2], s->balanced);
+    build_mitchell_table(in_ch, s->out_h, shift_y, PRAIRIE_TAB_CHROMA_TAPS, s->tab_host[3], s->balanced);
     if (CHECK_CU(cu->cuMemcpyHtoD(s->d_tab[2], s->tab_host[2],
-                                  (size_t)s->out_w * (SILO_TAB_CHROMA_TAPS + 1) * sizeof(float))) < 0 ||
+                                  (size_t)s->out_w * (PRAIRIE_TAB_CHROMA_TAPS + 1) * sizeof(float))) < 0 ||
         CHECK_CU(cu->cuMemcpyHtoD(s->d_tab[3], s->tab_host[3],
-                                  (size_t)s->out_h * (SILO_TAB_CHROMA_TAPS + 1) * sizeof(float))) < 0)
+                                  (size_t)s->out_h * (PRAIRIE_TAB_CHROMA_TAPS + 1) * sizeof(float))) < 0)
         return 0;
     s->tab_shift_x = shift_x;
     s->tab_shift_y = shift_y;
@@ -480,7 +480,7 @@ static int ensure_mitchell_chroma_tables(AVFilterContext *ctx, float shift_x, fl
 
 static int alloc_scale_buffers(AVFilterContext *ctx)
 {
-    SiloTonemapCUDAContext *s = ctx->priv;
+    PrairieTonemapCUDAContext *s = ctx->priv;
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
     int in_ch  = (s->in_h + 1) >> 1;
     int out_cw = (s->out_w + 1) >> 1;
@@ -511,7 +511,7 @@ fail:
 
 static int ensure_dovi_scale_buffers(AVFilterContext *ctx)
 {
-    SiloTonemapCUDAContext *s = ctx->priv;
+    PrairieTonemapCUDAContext *s = ctx->priv;
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
     int ret;
 
@@ -570,7 +570,7 @@ static inline void extract_chroma_shifts(enum AVChromaLocation loc,
     }
 }
 
-static uint64_t compute_gamut_lut_hash(const SiloColorResolved *r)
+static uint64_t compute_gamut_lut_hash(const PrairieColorResolved *r)
 {
     uint64_t h0 = 0x243F6A8885A308D3ULL;
     uint64_t h1 = 0x13198A2E03707344ULL;
@@ -588,7 +588,7 @@ static uint64_t compute_gamut_lut_hash(const SiloColorResolved *r)
 
 static void destroy_gamut_lut(AVFilterContext *ctx)
 {
-    SiloTonemapCUDAContext *s = ctx->priv;
+    PrairieTonemapCUDAContext *s = ctx->priv;
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
 
     if (s->gamut_tex) {
@@ -609,7 +609,7 @@ static void destroy_gamut_lut(AVFilterContext *ctx)
 
 static int ensure_gamut_lut(AVFilterContext *ctx, CUdeviceptr d_params, uint64_t ghash)
 {
-    SiloTonemapCUDAContext *s = ctx->priv;
+    PrairieTonemapCUDAContext *s = ctx->priv;
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
     int ret;
 
@@ -671,9 +671,9 @@ fail:
     return ret;
 }
 
-static void destroy_lut_slot(AVFilterContext *ctx, SiloLutSlot *slot)
+static void destroy_lut_slot(AVFilterContext *ctx, PrairieLutSlot *slot)
 {
-    SiloTonemapCUDAContext *s = ctx->priv;
+    PrairieTonemapCUDAContext *s = ctx->priv;
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
 
     if (slot->tex3d) {
@@ -701,10 +701,10 @@ static void destroy_lut_slot(AVFilterContext *ctx, SiloLutSlot *slot)
     slot->gamut_hash = 0;
 }
 
-static int ensure_lut_slot_storage(AVFilterContext *ctx, SiloLutSlot *slot,
+static int ensure_lut_slot_storage(AVFilterContext *ctx, PrairieLutSlot *slot,
                                    int lut_n, int is_u8res, int need_3d_lut)
 {
-    SiloTonemapCUDAContext *s = ctx->priv;
+    PrairieTonemapCUDAContext *s = ctx->priv;
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
     int ret;
 
@@ -712,7 +712,7 @@ static int ensure_lut_slot_storage(AVFilterContext *ctx, SiloLutSlot *slot,
         if (slot->d_params && !slot->has_3d_lut)
             return 0;
         destroy_lut_slot(ctx, slot);
-        ret = CHECK_CU(cu->cuMemAlloc(&slot->d_params, sizeof(SiloColorResolved)));
+        ret = CHECK_CU(cu->cuMemAlloc(&slot->d_params, sizeof(PrairieColorResolved)));
         if (ret < 0)
             goto fail;
         slot->has_3d_lut = 0;
@@ -759,7 +759,7 @@ static int ensure_lut_slot_storage(AVFilterContext *ctx, SiloLutSlot *slot,
     if (ret < 0)
         goto fail;
 
-    ret = CHECK_CU(cu->cuMemAlloc(&slot->d_params, sizeof(SiloColorResolved)));
+    ret = CHECK_CU(cu->cuMemAlloc(&slot->d_params, sizeof(PrairieColorResolved)));
     if (ret < 0)
         goto fail;
 
@@ -775,10 +775,10 @@ fail:
 
 static av_cold int init(AVFilterContext *ctx)
 {
-    SiloTonemapCUDAContext *s = ctx->priv;
+    PrairieTonemapCUDAContext *s = ctx->priv;
     int ret;
 
-    ret = silo_ff_validate_options(ctx, &s->opt);
+    ret = prairie_ff_validate_options(ctx, &s->opt);
     if (ret < 0)
         return ret;
 
@@ -793,16 +793,16 @@ static av_cold int init(AVFilterContext *ctx)
         }
     }
 
-    silo_color_state_init(&s->color_state);
+    prairie_color_state_init(&s->color_state);
     s->last_raw_idx = -1;
     return 0;
 }
 
 static av_cold void uninit(AVFilterContext *ctx)
 {
-    SiloTonemapCUDAContext *s = ctx->priv;
+    PrairieTonemapCUDAContext *s = ctx->priv;
 
-    for (int i = 0; i < SILO_RAW_CACHE_SLOTS; i++)
+    for (int i = 0; i < PRAIRIE_RAW_CACHE_SLOTS; i++)
         clear_raw_entry(&s->raw_cache[i]);
 
     if (s->hwctx) {
@@ -811,7 +811,7 @@ static av_cold void uninit(AVFilterContext *ctx)
         if (CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx)) >= 0) {
             free_scale_buffers(ctx);
             destroy_gamut_lut(ctx);
-            for (int i = 0; i < SILO_LUT_CACHE_SLOTS; i++)
+            for (int i = 0; i < PRAIRIE_LUT_CACHE_SLOTS; i++)
                 destroy_lut_slot(ctx, &s->lut_cache[i]);
             if (s->cu_module) {
                 CHECK_CU(cu->cuModuleUnload(s->cu_module));
@@ -830,15 +830,15 @@ static av_cold int config_props(AVFilterLink *outlink)
     AVFilterLink *inlink = ctx->inputs[0];
     FilterLink *inl  = ff_filter_link(inlink);
     FilterLink *outl = ff_filter_link(outlink);
-    SiloTonemapCUDAContext *s = ctx->priv;
+    PrairieTonemapCUDAContext *s = ctx->priv;
     AVHWFramesContext *in_frames_ctx;
     AVHWFramesContext *out_frames_ctx;
     CudaFunctions *cu;
     CUcontext dummy;
     int ret;
 
-    extern const unsigned char ff_silo_tonemap_ptx_data[];
-    extern const unsigned int  ff_silo_tonemap_ptx_len;
+    extern const unsigned char ff_prairie_tonemap_ptx_data[];
+    extern const unsigned int  ff_prairie_tonemap_ptx_len;
 
     if (!inl->hw_frames_ctx) {
         av_log(ctx, AV_LOG_ERROR, "No CUDA hardware frames context provided on input\n");
@@ -853,8 +853,8 @@ static av_cold int config_props(AVFilterLink *outlink)
         return AVERROR(ENOSYS);
     }
 
-    s->in_fmt_id  = pixfmt_to_silo_id(s->in_fmt);
-    s->out_fmt_id = pixfmt_to_silo_id(s->out_fmt);
+    s->in_fmt_id  = pixfmt_to_prairie_id(s->in_fmt);
+    s->out_fmt_id = pixfmt_to_prairie_id(s->out_fmt);
     if (s->in_fmt == AV_PIX_FMT_P010)
         s->in_inv_max = 1.0f / 1023.0f;
     else if (s->in_fmt == AV_PIX_FMT_P016)
@@ -864,14 +864,14 @@ static av_cold int config_props(AVFilterLink *outlink)
 
     s->in_w = inlink->w;
     s->in_h = inlink->h;
-    ret = silo_ff_resolve_scale_dims(s->in_w, s->in_h, s->opt.out_w, s->opt.out_h, &s->out_w, &s->out_h);
+    ret = prairie_ff_resolve_scale_dims(s->in_w, s->in_h, s->opt.out_w, s->opt.out_h, &s->out_w, &s->out_h);
     if (ret < 0) {
         av_log(ctx, AV_LOG_ERROR, "Invalid scale dimensions w=%d h=%d for input %dx%d\n",
                s->opt.out_w, s->opt.out_h, s->in_w, s->in_h);
         return ret;
     }
     s->is_scaled = (s->out_w != s->in_w || s->out_h != s->in_h);
-    s->use_mitchell_scaled = (s->is_scaled && s->opt.quality != SILO_QUALITY_FAST);
+    s->use_mitchell_scaled = (s->is_scaled && s->opt.quality != PRAIRIE_QUALITY_FAST);
     s->need_3d_lut = !s->use_mitchell_scaled;
 
     outlink->w = s->out_w;
@@ -887,10 +887,10 @@ static av_cold int config_props(AVFilterLink *outlink)
     if (s->opt.lut_size > 0) {
         s->lut_n = av_clip(s->opt.lut_size, 17, 65);
     } else {
-        s->lut_n = (s->opt.quality == SILO_QUALITY_FAST) ? 49 : 65;
+        s->lut_n = (s->opt.quality == PRAIRIE_QUALITY_FAST) ? 49 : 65;
     }
-    s->use_u8res = (s->opt.quality != SILO_QUALITY_ULTRA) ? 1 : 0;
-    s->balanced  = (s->use_mitchell_scaled && s->opt.quality == SILO_QUALITY_BALANCED);
+    s->use_u8res = (s->opt.quality != PRAIRIE_QUALITY_ULTRA) ? 1 : 0;
+    s->balanced  = (s->use_mitchell_scaled && s->opt.quality == PRAIRIE_QUALITY_BALANCED);
     if (s->balanced) {
         /* float LUT sampled once per output pixel after the resize */
         s->need_3d_lut = 1;
@@ -920,8 +920,8 @@ static av_cold int config_props(AVFilterLink *outlink)
     s->hwctx = in_frames_ctx->device_ctx->hwctx;
     cu = s->hwctx->internal->cuda_dl;
 
-    s->cuSurfObjectCreate  = (tcuSurfObjectCreate *)SILO_CUDA_SYM(cu->lib, "cuSurfObjectCreate");
-    s->cuSurfObjectDestroy = (tcuSurfObjectDestroy *)SILO_CUDA_SYM(cu->lib, "cuSurfObjectDestroy");
+    s->cuSurfObjectCreate  = (tcuSurfObjectCreate *)PRAIRIE_CUDA_SYM(cu->lib, "cuSurfObjectCreate");
+    s->cuSurfObjectDestroy = (tcuSurfObjectDestroy *)PRAIRIE_CUDA_SYM(cu->lib, "cuSurfObjectDestroy");
     if (!s->cuSurfObjectCreate || !s->cuSurfObjectDestroy) {
         av_log(ctx, AV_LOG_ERROR, "CUDA driver missing cuSurfObjectCreate/Destroy\n");
         return AVERROR(ENOSYS);
@@ -933,67 +933,67 @@ static av_cold int config_props(AVFilterLink *outlink)
 
     if (!s->cu_module) {
         ret = ff_cuda_load_module(ctx, s->hwctx, &s->cu_module,
-                                  ff_silo_tonemap_ptx_data, ff_silo_tonemap_ptx_len);
+                                  ff_prairie_tonemap_ptx_data, ff_prairie_tonemap_ptx_len);
         if (ret < 0)
             goto fail_pop;
     }
 
-    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_gamut_lut_gen, s->cu_module, "silo_gamut_lut_gen_u16"));
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_gamut_lut_gen, s->cu_module, "prairie_gamut_lut_gen_u16"));
     if (ret < 0) goto fail_pop;
-    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_lut_u8res, s->cu_module, "silo_lut_gen_u8res"));
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_lut_u8res, s->cu_module, "prairie_lut_gen_u8res"));
     if (ret < 0) goto fail_pop;
-    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_lut_f16, s->cu_module, "silo_lut_gen_f16"));
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_lut_f16, s->cu_module, "prairie_lut_gen_f16"));
     if (ret < 0) goto fail_pop;
-    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_p010_u8res_bilerp, s->cu_module, "silo_tonemap_p010_nv12_4x2_u8res_bilerp"));
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_p010_u8res_bilerp, s->cu_module, "prairie_tonemap_p010_nv12_4x2_u8res_bilerp"));
     if (ret < 0) goto fail_pop;
-    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_p010_u8res_fast, s->cu_module, "silo_tonemap_p010_nv12_4x2_u8res_fast"));
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_p010_u8res_fast, s->cu_module, "prairie_tonemap_p010_nv12_4x2_u8res_fast"));
     if (ret < 0) goto fail_pop;
-    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_p010_f16_ultra, s->cu_module, "silo_tonemap_p010_nv12_4x2_f16_ultra"));
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_p010_f16_ultra, s->cu_module, "prairie_tonemap_p010_nv12_4x2_f16_ultra"));
     if (ret < 0) goto fail_pop;
-    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_generic_2x2, s->cu_module, "silo_tonemap_generic_2x2"));
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_generic_2x2, s->cu_module, "prairie_tonemap_generic_2x2"));
     if (ret < 0) goto fail_pop;
-    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_scale_p010, s->cu_module, "silo_tonemap_scale_p010_nv12"));
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_scale_p010, s->cu_module, "prairie_tonemap_scale_p010_nv12"));
     if (ret < 0) goto fail_pop;
-    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_scale_generic, s->cu_module, "silo_tonemap_scale_generic"));
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_scale_generic, s->cu_module, "prairie_tonemap_scale_generic"));
     if (ret < 0) goto fail_pop;
-    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_mitchell_h_y, s->cu_module, "silo_mitchell_h_y"));
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_mitchell_h_y, s->cu_module, "prairie_mitchell_h_y"));
     if (ret < 0) goto fail_pop;
-    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_mitchell_h_uv, s->cu_module, "silo_mitchell_h_uv"));
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_mitchell_h_uv, s->cu_module, "prairie_mitchell_h_uv"));
     if (ret < 0) goto fail_pop;
-    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_mitchell_v_tonemap_444, s->cu_module, "silo_mitchell_v_tonemap_444"));
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_mitchell_v_tonemap_444, s->cu_module, "prairie_mitchell_v_tonemap_444"));
     if (ret < 0) goto fail_pop;
-    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_chroma_h_mitchell_420, s->cu_module, "silo_chroma_h_mitchell_420"));
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_chroma_h_mitchell_420, s->cu_module, "prairie_chroma_h_mitchell_420"));
     if (ret < 0) goto fail_pop;
-    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_chroma_v_mitchell_420, s->cu_module, "silo_chroma_v_mitchell_420"));
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_chroma_v_mitchell_420, s->cu_module, "prairie_chroma_v_mitchell_420"));
     if (ret < 0) goto fail_pop;
-    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_dovi_linearize_4k, s->cu_module, "silo_dovi_linearize_4k"));
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_dovi_linearize_4k, s->cu_module, "prairie_dovi_linearize_4k"));
     if (ret < 0) goto fail_pop;
-    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_mitchell_h_rgb, s->cu_module, "silo_mitchell_h_rgb"));
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_mitchell_h_rgb, s->cu_module, "prairie_mitchell_h_rgb"));
     if (ret < 0) goto fail_pop;
-    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_mitchell_v_tonemap_rgb, s->cu_module, "silo_mitchell_v_tonemap_rgb"));
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_mitchell_v_tonemap_rgb, s->cu_module, "prairie_mitchell_v_tonemap_rgb"));
     if (ret < 0) goto fail_pop;
     {
         static const char *const tab_tp_names[3] = { "8", "12", "16" };
         char name[64];
         for (int i = 0; i < 3; i++) {
-            snprintf(name, sizeof(name), "silo_tab_h_y_%s", tab_tp_names[i]);
+            snprintf(name, sizeof(name), "prairie_tab_h_y_%s", tab_tp_names[i]);
             ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_tab_h_y[i], s->cu_module, name));
             if (ret < 0) goto fail_pop;
-            snprintf(name, sizeof(name), "silo_tab_v_tonemap_444_%s", tab_tp_names[i]);
+            snprintf(name, sizeof(name), "prairie_tab_v_tonemap_444_%s", tab_tp_names[i]);
             ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_tab_v_tm[i], s->cu_module, name));
             if (ret < 0) goto fail_pop;
-            snprintf(name, sizeof(name), "silo_tab_v_tonemap_444_lut_%s", tab_tp_names[i]);
+            snprintf(name, sizeof(name), "prairie_tab_v_tonemap_444_lut_%s", tab_tp_names[i]);
             ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_tab_v_tm_lut[i], s->cu_module, name));
             if (ret < 0) goto fail_pop;
         }
-        ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_tab_h_uv, s->cu_module, "silo_tab_h_uv_8"));
+        ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_tab_h_uv, s->cu_module, "prairie_tab_h_uv_8"));
         if (ret < 0) goto fail_pop;
     }
 
-    for (int i = 0; i < SILO_RAW_CACHE_SLOTS; i++)
+    for (int i = 0; i < PRAIRIE_RAW_CACHE_SLOTS; i++)
         clear_raw_entry(&s->raw_cache[i]);
     s->last_raw_idx = -1;
-    for (int i = 0; i < SILO_LUT_CACHE_SLOTS; i++)
+    for (int i = 0; i < PRAIRIE_LUT_CACHE_SLOTS; i++)
         destroy_lut_slot(ctx, &s->lut_cache[i]);
 
     if (s->use_mitchell_scaled) {
@@ -1033,7 +1033,7 @@ fail_pop:
 
 static int acquire_lut_slot(AVFilterContext *ctx, const AVFrame *in, int *out_slot_idx)
 {
-    SiloTonemapCUDAContext *s = ctx->priv;
+    PrairieTonemapCUDAContext *s = ctx->priv;
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
 
     uint64_t props_key = ((uint64_t)(uint32_t)in->color_trc)
@@ -1046,9 +1046,9 @@ static int acquire_lut_slot(AVFilterContext *ctx, const AVFrame *in, int *out_sl
 
     /* Fast path 1: O(1) pinned AVBuffer pointer identity on last-used entry */
     if (s->last_raw_idx >= 0) {
-        const SiloRawMetaEntry *e = &s->raw_cache[s->last_raw_idx];
+        const PrairieRawMetaEntry *e = &s->raw_cache[s->last_raw_idx];
         if (raw_entry_ptr_matches(e, props_key, sds)) {
-            SiloLutSlot *slot = &s->lut_cache[e->slot_idx];
+            PrairieLutSlot *slot = &s->lut_cache[e->slot_idx];
             if (slot->valid && slot->hash == e->lut_hash) {
                 slot->last_used = ++s->lru_clock;
                 *out_slot_idx = e->slot_idx;
@@ -1058,10 +1058,10 @@ static int acquire_lut_slot(AVFilterContext *ctx, const AVFrame *in, int *out_sl
     }
 
     /* Fast path 2: scan 32-entry pointer-pinned cache */
-    for (int i = 0; i < SILO_RAW_CACHE_SLOTS; i++) {
-        const SiloRawMetaEntry *e = &s->raw_cache[i];
+    for (int i = 0; i < PRAIRIE_RAW_CACHE_SLOTS; i++) {
+        const PrairieRawMetaEntry *e = &s->raw_cache[i];
         if (raw_entry_ptr_matches(e, props_key, sds)) {
-            SiloLutSlot *slot = &s->lut_cache[e->slot_idx];
+            PrairieLutSlot *slot = &s->lut_cache[e->slot_idx];
             if (slot->valid && slot->hash == e->lut_hash) {
                 slot->last_used = ++s->lru_clock;
                 s->last_raw_idx = i;
@@ -1074,10 +1074,10 @@ static int acquire_lut_slot(AVFilterContext *ctx, const AVFrame *in, int *out_sl
     /* Fast path 3: 128-bit content hash for freshly allocated identical metadata */
     uint64_t c_lo, c_hi;
     compute_content_hash(props_key, sds, &c_lo, &c_hi);
-    for (int i = 0; i < SILO_RAW_CACHE_SLOTS; i++) {
-        const SiloRawMetaEntry *e = &s->raw_cache[i];
+    for (int i = 0; i < PRAIRIE_RAW_CACHE_SLOTS; i++) {
+        const PrairieRawMetaEntry *e = &s->raw_cache[i];
         if (e->valid && e->content_lo == c_lo && e->content_hi == c_hi) {
-            SiloLutSlot *slot = &s->lut_cache[e->slot_idx];
+            PrairieLutSlot *slot = &s->lut_cache[e->slot_idx];
             if (slot->valid && slot->hash == e->lut_hash) {
                 slot->last_used = ++s->lru_clock;
                 s->last_raw_idx = i;
@@ -1088,13 +1088,13 @@ static int acquire_lut_slot(AVFilterContext *ctx, const AVFrame *in, int *out_sl
     }
 
     /* Slow path: resolve color science and lookup / build GPU 3D LUT */
-    SiloFrameColorDesc desc;
-    SiloColorResolved resolved;
-    silo_ff_extract_frame_color_desc(in, s->in_fmt, &s->opt, &desc);
-    silo_color_resolve(&s->color_state, &desc, &resolved);
+    PrairieFrameColorDesc desc;
+    PrairieColorResolved resolved;
+    prairie_ff_extract_frame_color_desc(in, s->in_fmt, &s->opt, &desc);
+    prairie_color_resolve(&s->color_state, &desc, &resolved);
 
     int slot_idx = -1;
-    for (int i = 0; i < SILO_LUT_CACHE_SLOTS; i++) {
+    for (int i = 0; i < PRAIRIE_LUT_CACHE_SLOTS; i++) {
         if (s->lut_cache[i].valid && s->lut_cache[i].hash == resolved.hash) {
             slot_idx = i;
             break;
@@ -1104,7 +1104,7 @@ static int acquire_lut_slot(AVFilterContext *ctx, const AVFrame *in, int *out_sl
     if (slot_idx < 0) {
         uint64_t oldest = UINT64_MAX;
         slot_idx = 0;
-        for (int i = 0; i < SILO_LUT_CACHE_SLOTS; i++) {
+        for (int i = 0; i < PRAIRIE_LUT_CACHE_SLOTS; i++) {
             if (!s->lut_cache[i].valid) {
                 slot_idx = i;
                 break;
@@ -1115,7 +1115,7 @@ static int acquire_lut_slot(AVFilterContext *ctx, const AVFrame *in, int *out_sl
             }
         }
 
-        SiloLutSlot *slot = &s->lut_cache[slot_idx];
+        PrairieLutSlot *slot = &s->lut_cache[slot_idx];
         int ret = ensure_lut_slot_storage(ctx, slot, s->lut_n, s->use_u8res, s->need_3d_lut);
         if (ret < 0)
             return ret;
@@ -1125,7 +1125,7 @@ static int acquire_lut_slot(AVFilterContext *ctx, const AVFrame *in, int *out_sl
         if (ret < 0)
             return ret;
 
-        int need_gamut = (resolved.need_gamut_map && resolved.gamut_mode == SILO_GAMUT_PERCEPTUAL);
+        int need_gamut = (resolved.need_gamut_map && resolved.gamut_mode == PRAIRIE_GAMUT_PERCEPTUAL);
         uint64_t ghash = need_gamut ? compute_gamut_lut_hash(&resolved) : 0;
         if (need_gamut) {
             ret = ensure_gamut_lut(ctx, slot->d_params, ghash);
@@ -1162,8 +1162,8 @@ static int acquire_lut_slot(AVFilterContext *ctx, const AVFrame *in, int *out_sl
     s->lut_cache[slot_idx].last_used = ++s->lru_clock;
 
     int raw_idx = s->raw_cache_next;
-    s->raw_cache_next = (s->raw_cache_next + 1) % SILO_RAW_CACHE_SLOTS;
-    SiloRawMetaEntry *entry = &s->raw_cache[raw_idx];
+    s->raw_cache_next = (s->raw_cache_next + 1) % PRAIRIE_RAW_CACHE_SLOTS;
+    PrairieRawMetaEntry *entry = &s->raw_cache[raw_idx];
     clear_raw_entry(entry);
     entry->valid      = 1;
     entry->props_key  = props_key;
@@ -1207,7 +1207,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
 {
     AVFilterContext *ctx     = inlink->dst;
     AVFilterLink    *outlink = ctx->outputs[0];
-    SiloTonemapCUDAContext *s = ctx->priv;
+    PrairieTonemapCUDAContext *s = ctx->priv;
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
     AVFrame *out = NULL;
     CUcontext dummy;
@@ -1256,7 +1256,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
     out->color_range     = (enum AVColorRange)(s->opt.range >= 0 ? s->opt.range : AVCOL_RANGE_MPEG);
 
     {
-        const SiloLutSlot *slot = &s->lut_cache[slot_idx];
+        const PrairieLutSlot *slot = &s->lut_cache[slot_idx];
         CUdeviceptr src_y  = (CUdeviceptr)in->data[0];
         CUdeviceptr src_u  = (CUdeviceptr)in->data[1];
         CUdeviceptr src_v  = (CUdeviceptr)in->data[2];
@@ -1351,7 +1351,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                         &iw, &ih, &ow, &in_fid, &inv_max
                     };
                     ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_tab_h_y[ti],
-                                                      DIV_UP(ow, 32), DIV_UP(DIV_UP(ih, SILO_TAB_ROWS), 8), 1,
+                                                      DIV_UP(ow, 32), DIV_UP(DIV_UP(ih, PRAIRIE_TAB_ROWS), 8), 1,
                                                       32, 8, 1,
                                                       0, s->hwctx->stream, hy_args, NULL));
                     if (ret < 0) goto fail;
@@ -1361,7 +1361,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                         &in_cw, &in_ch, &ow, &in_fid, &inv_max
                     };
                     ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_tab_h_uv,
-                                                      DIV_UP(ow, 32), DIV_UP(DIV_UP(in_ch, SILO_TAB_ROWS), 8), 1,
+                                                      DIV_UP(ow, 32), DIV_UP(DIV_UP(in_ch, PRAIRIE_TAB_ROWS), 8), 1,
                                                       32, 8, 1,
                                                       0, s->hwctx->stream, huv_args, NULL));
                     if (ret < 0) goto fail;
@@ -1446,7 +1446,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                 &sy16, &oy, &su16, &ou, &sv16, &ov
             };
             if (is_u8res) {
-                CUfunction fn = (s->opt.quality == SILO_QUALITY_FAST)
+                CUfunction fn = (s->opt.quality == PRAIRIE_QUALITY_FAST)
                               ? s->cu_func_p010_u8res_fast
                               : s->cu_func_p010_u8res_bilerp;
                 int gx = DIV_UP(DIV_UP(w, 4), 32);
@@ -1528,7 +1528,7 @@ fail:
 
 static int query_formats(AVFilterContext *avctx)
 {
-    SiloTonemapCUDAContext *s = avctx->priv;
+    PrairieTonemapCUDAContext *s = avctx->priv;
     AVFilterFormats *formats;
     int ret;
     static const enum AVPixelFormat pix_fmts[] = { AV_PIX_FMT_CUDA, AV_PIX_FMT_NONE };
@@ -1557,21 +1557,21 @@ static int query_formats(AVFilterContext *avctx)
     return 0;
 }
 
-#define OFFSET(x) offsetof(SiloTonemapCUDAContext, x)
-static const AVOption silo_tonemap_cuda_options[] = {
-    SILO_TONEMAP_COMMON_OPTIONS(SiloTonemapCUDAContext, opt),
-    { "format", "Output pixel format (nv12, yuv420p)", OFFSET(format_str), AV_OPT_TYPE_STRING, { .str = "nv12" }, .flags = SILO_TONEMAP_OPT_FLAGS },
+#define OFFSET(x) offsetof(PrairieTonemapCUDAContext, x)
+static const AVOption prairie_tonemap_cuda_options[] = {
+    PRAIRIE_TONEMAP_COMMON_OPTIONS(PrairieTonemapCUDAContext, opt),
+    { "format", "Output pixel format (nv12, yuv420p)", OFFSET(format_str), AV_OPT_TYPE_STRING, { .str = "nv12" }, .flags = PRAIRIE_TONEMAP_OPT_FLAGS },
     { NULL }
 };
 
-static const AVClass silo_tonemap_cuda_class = {
-    .class_name = "silo_tonemap_cuda",
+static const AVClass prairie_tonemap_cuda_class = {
+    .class_name = "prairie_tonemap_cuda",
     .item_name  = av_default_item_name,
-    .option     = silo_tonemap_cuda_options,
+    .option     = prairie_tonemap_cuda_options,
     .version    = LIBAVUTIL_VERSION_INT,
 };
 
-static const AVFilterPad silo_tonemap_cuda_inputs[] = {
+static const AVFilterPad prairie_tonemap_cuda_inputs[] = {
     {
         .name         = "default",
         .type         = AVMEDIA_TYPE_VIDEO,
@@ -1579,7 +1579,7 @@ static const AVFilterPad silo_tonemap_cuda_inputs[] = {
     },
 };
 
-static const AVFilterPad silo_tonemap_cuda_outputs[] = {
+static const AVFilterPad prairie_tonemap_cuda_outputs[] = {
     {
         .name         = "default",
         .type         = AVMEDIA_TYPE_VIDEO,
@@ -1587,18 +1587,18 @@ static const AVFilterPad silo_tonemap_cuda_outputs[] = {
     },
 };
 
-const FFFilter ff_vf_silo_tonemap_cuda = {
-    .p.name        = "silo_tonemap_cuda",
-    .p.description = NULL_IF_CONFIG_SMALL("Silo GPU-accelerated HDR-to-SDR tone mapping and scaling (CUDA)"),
+const FFFilter ff_vf_prairie_tonemap_cuda = {
+    .p.name        = "prairie_tonemap_cuda",
+    .p.description = NULL_IF_CONFIG_SMALL("Prairie GPU-accelerated HDR-to-SDR tone mapping and scaling (CUDA)"),
 
     .init          = init,
     .uninit        = uninit,
 
-    .priv_size     = sizeof(SiloTonemapCUDAContext),
-    .p.priv_class  = &silo_tonemap_cuda_class,
+    .priv_size     = sizeof(PrairieTonemapCUDAContext),
+    .p.priv_class  = &prairie_tonemap_cuda_class,
 
-    FILTER_INPUTS(silo_tonemap_cuda_inputs),
-    FILTER_OUTPUTS(silo_tonemap_cuda_outputs),
+    FILTER_INPUTS(prairie_tonemap_cuda_inputs),
+    FILTER_OUTPUTS(prairie_tonemap_cuda_outputs),
 
     FILTER_QUERY_FUNC(query_formats),
 

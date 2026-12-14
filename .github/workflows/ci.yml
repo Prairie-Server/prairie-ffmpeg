@@ -13,11 +13,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Compile and run color core + ABI unit tests
         run: |
-          gcc -std=c99 -O3 -Wall -Wextra -Werror -c src/libavfilter/silo_color.c -o /tmp/silo_color.o
+          gcc -std=c99 -O3 -Wall -Wextra -Werror -c src/libavfilter/prairie_color.c -o /tmp/prairie_color.o
           gcc -std=c11 -O2 -Wall -Wextra -Werror -Isrc/libavfilter \
-            src/libavfilter/silo_color.c tests/test_silo_unit.c -lm -o /tmp/test_silo_unit
-          /tmp/test_silo_unit
-          gcc -std=c99 -O3 -Wall -Wextra -Werror src/libavfilter/silo_color.c tests/bench_silo_color.c -lm -o /tmp/bench_silo_color
+            src/libavfilter/prairie_color.c tests/test_prairie_unit.c -lm -o /tmp/test_prairie_unit
+          /tmp/test_prairie_unit
+          gcc -std=c99 -O3 -Wall -Wextra -Werror src/libavfilter/prairie_color.c tests/bench_prairie_color.c -lm -o /tmp/bench_prairie_color
       - name: Validate shell scripts and patch formatting
         run: |
           bash -n scripts/apply-overlay.sh
@@ -50,10 +50,10 @@ jobs:
             --file docker/Dockerfile.release-trixie \
             --build-arg TARGETARCH=amd64 \
             --build-arg JELLYFIN_FFMPEG_TAG="${JELLYFIN_FFMPEG_TAG}" \
-            --build-arg SILO_FFMPEG_VERSION="${SILO_FFMPEG_VERSION}" \
+            --build-arg PRAIRIE_FFMPEG_VERSION="${PRAIRIE_FFMPEG_VERSION}" \
             --target runtime-test \
             --load \
-            -t silo-ffmpeg-ci:trixie-runtime .
+            -t prairie-ffmpeg-ci:trixie-runtime .
 
   build-macos:
     needs: color-core-check

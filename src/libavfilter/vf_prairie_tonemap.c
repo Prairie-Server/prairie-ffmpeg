@@ -1,7 +1,7 @@
 /*
- * Silo CPU SIMD HDR-to-SDR tone-mapping filter (AVX-512 / AVX2 / ARM64 NEON / scalar).
+ * Prairie CPU SIMD HDR-to-SDR tone-mapping filter (AVX-512 / AVX2 / ARM64 NEON / scalar).
  *
- * Uses the shared Silo perceptual IPT + BT.2408 color science core to build
+ * Uses the shared Prairie perceptual IPT + BT.2408 color science core to build
  * cached Q15 3D YCbCr LUTs in parallel across slice threads, and evaluates
  * branchless tetrahedral interpolation with fused 4:2:0 chroma handling and
  * optional fused area/bilinear downscaling.
@@ -19,7 +19,7 @@
  *   License as published by the Free Software Foundation; either
  *   version 2.1 of the License, or (at your option) any later version.
  *
- * Modified for silo-ffmpeg in 2026.
+ * Modified for prairie-ffmpeg in 2026.
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
@@ -48,55 +48,55 @@
 #include "formats.h"
 #include "video.h"
 
-#include "silo_color.h"
-#include "silo_ff_common.h"
+#include "prairie_color.h"
+#include "prairie_ff_common.h"
 
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
-#define SILO_HAVE_X86_SIMD 1
-#define SILO_TARGET_AVX512 __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl")))
-#define SILO_TARGET_AVX2   __attribute__((target("avx2")))
-#define SILO_ALWAYS_INLINE __attribute__((always_inline)) inline
+#define PRAIRIE_HAVE_X86_SIMD 1
+#define PRAIRIE_TARGET_AVX512 __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl")))
+#define PRAIRIE_TARGET_AVX2   __attribute__((target("avx2")))
+#define PRAIRIE_ALWAYS_INLINE __attribute__((always_inline)) inline
 #else
-#define SILO_ALWAYS_INLINE inline
+#define PRAIRIE_ALWAYS_INLINE inline
 #endif
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
-#define SILO_HAVE_NEON_SIMD 1
+#define PRAIRIE_HAVE_NEON_SIMD 1
 #endif
 
-#define SILO_LUT_CACHE_SLOTS  16
-#define SILO_DOVI_LUT_SLOTS   4
-#define SILO_AXIS_SHIFT       8
-#define SILO_GAMUT_LUT_I      48
-#define SILO_GAMUT_LUT_C      32
-#define SILO_GAMUT_LUT_H      256
+#define PRAIRIE_LUT_CACHE_SLOTS  16
+#define PRAIRIE_DOVI_LUT_SLOTS   4
+#define PRAIRIE_AXIS_SHIFT       8
+#define PRAIRIE_GAMUT_LUT_I      48
+#define PRAIRIE_GAMUT_LUT_C      32
+#define PRAIRIE_GAMUT_LUT_H      256
 
-typedef struct SiloDoviPqLutEntry {
+typedef struct PrairieDoviPqLutEntry {
     int valid;
     uint64_t hash;
     uint64_t last_used;
     int n;
     uint16_t *lut64; /* n^3 * 4 uint16_t: [R_pq, G_pq, B_pq, 0] in [0..32760] */
-} SiloDoviPqLutEntry;
+} PrairieDoviPqLutEntry;
 
-enum SiloSimdBackend {
-    SILO_SIMD_SCALAR = 0,
-    SILO_SIMD_AVX2,
-    SILO_SIMD_AVX512,
-    SILO_SIMD_NEON,
+enum PrairieSimdBackend {
+    PRAIRIE_SIMD_SCALAR = 0,
+    PRAIRIE_SIMD_AVX2,
+    PRAIRIE_SIMD_AVX512,
+    PRAIRIE_SIMD_NEON,
 };
 
-enum SiloInFmtKind {
-    SILO_IN_420P10 = 0, /* yuv420p10le / yuv420p12le (planar 16-bit, zero shift) */
-    SILO_IN_P010   = 1, /* p010le (semi-planar 16-bit MSBs >> 6) */
-    SILO_IN_420P8  = 2, /* yuv420p (planar 8-bit) */
-    SILO_IN_NV12   = 3, /* nv12 (semi-planar 8-bit) */
+enum PrairieInFmtKind {
+    PRAIRIE_IN_420P10 = 0, /* yuv420p10le / yuv420p12le (planar 16-bit, zero shift) */
+    PRAIRIE_IN_P010   = 1, /* p010le (semi-planar 16-bit MSBs >> 6) */
+    PRAIRIE_IN_420P8  = 2, /* yuv420p (planar 8-bit) */
+    PRAIRIE_IN_NV12   = 3, /* nv12 (semi-planar 8-bit) */
 };
 
-typedef struct SiloAxisMap {
+typedef struct PrairieAxisMap {
     /* 32-bit exact Q15 mapping (used by scalar / AVX2 / NEON) */
     int32_t scale_fx;   /* (lut_scale * (N - 1) * 32768 * 256) / max_sample */
     int32_t offset_fx;  /* (lut_offset * (N - 1) * 32768 * 256) + 128       */
@@ -106,34 +106,34 @@ typedef struct SiloAxisMap {
     uint16_t neg_off16; /* round(-lut_offset * (N-1) * 512)                 */
     uint16_t max_q9;    /* (N - 1) * 512 - 1                                */
     uint16_t shift_u16; /* 16 - bit_depth (8, 6, or 4)                      */
-} SiloAxisMap;
+} PrairieAxisMap;
 
-typedef struct SiloLutCacheEntry {
+typedef struct PrairieLutCacheEntry {
     int valid;
     uint64_t hash;
     uint64_t last_used;
     int ny;
     int nc;
     int is_dovi_pq_rgb_in;
-    SiloFrameColorDesc desc;
-    SiloColorResolved resolved;
+    PrairieFrameColorDesc desc;
+    PrairieColorResolved resolved;
     /* 64-byte aligned 3D LUT: 4 x uint16_t per entry [Y, Cb, Cr, 0], scaled to [0..32640] (255*128). */
     uint16_t *lut64;
     size_t lut64_elems;
-} SiloLutCacheEntry;
+} PrairieLutCacheEntry;
 
-typedef struct SiloTonemapContext {
+typedef struct PrairieTonemapContext {
     const AVClass *class;
-    SiloTonemapOptions opt;
+    PrairieTonemapOptions opt;
     char *format_str;
     enum AVPixelFormat out_fmt;
     int chroma_fast;     /* 1 for quality=fast (shared quad chroma), 0 for bilinear chroma */
     int cosited_chroma;  /* 1 for [0.25, 0.5, 0.25] LEFT output chroma filter */
     int simd_override;   /* -1=auto, 0=scalar, 1=avx2, 2=avx512, 3=neon */
 
-    enum SiloSimdBackend simd;
-    SiloColorState color_state;
-    SiloLutCacheEntry cache[SILO_LUT_CACHE_SLOTS];
+    enum PrairieSimdBackend simd;
+    PrairieColorState color_state;
+    PrairieLutCacheEntry cache[PRAIRIE_LUT_CACHE_SLOTS];
     uint64_t lru_counter;
 
     int in_w, in_h;
@@ -143,13 +143,13 @@ typedef struct SiloTonemapContext {
     int balanced;   /* quality=balanced: triangle resize, every source kind resized before the 3D LUT */
 
     /* Precomputed separable Mitchell-Netravali 1D tap tables */
-    struct SiloMitchell1D *m_hy;
-    struct SiloMitchell1D *m_vy;
-    struct SiloMitchell1D *m_hc;
-    struct SiloMitchell1D *m_vc;
+    struct PrairieMitchell1D *m_hy;
+    struct PrairieMitchell1D *m_vy;
+    struct PrairieMitchell1D *m_hc;
+    struct PrairieMitchell1D *m_vc;
     /* Plans of the vertical-first path. Its first pass keeps the normalised sample in Q14 and truncates
      * it to half-float precision (see mitchell_trunc_half_q14), so the gains are folded into the weights. */
-    struct SiloMitchell1D *m_hy_t, *m_vy_t, *m_hc_t, *m_vc_t;
+    struct PrairieMitchell1D *m_hy_t, *m_vy_t, *m_hc_t, *m_vc_t;
     int in_depth;       /* bits per input sample */
     enum AVChromaLocation m_chroma_loc;
 
@@ -163,7 +163,7 @@ typedef struct SiloTonemapContext {
     /* Lazy-allocated scratch buffers for DV P5 RPU-first PQ-domain scaled path */
     int16_t *m_dovi_h_g;  /* out_w * in_h (Q12 signed, G channel; R reuses m_horiz_y) */
     int16_t *m_dovi_h_b;  /* out_w * in_h (Q12 signed, B channel) */
-    SiloDoviPqLutEntry dovi_pq_cache[SILO_DOVI_LUT_SLOTS];
+    PrairieDoviPqLutEntry dovi_pq_cache[PRAIRIE_DOVI_LUT_SLOTS];
     uint64_t dovi_pq_lru;
 
     /* Cached 48x32x256 ICh perceptual gamut 3D LUT (RGBA16_UNORM, matches libplacebo) */
@@ -175,20 +175,20 @@ typedef struct SiloTonemapContext {
     int max_threads;
     uint16_t *scale_buf;
     size_t scale_buf_stride;
-} SiloTonemapContext;
+} PrairieTonemapContext;
 
 /* ==========================================================================
  * Fast L1-resident IEEE-754 1D tables for exact PQ / BT.1886 acceleration
  * (used by parallel 3D LUT builder and DV P5 analytical 720p evaluation)
  * ========================================================================== */
 
-#define SILO_PQ_M1_C (2610.0f / 16384.0f)
-#define SILO_PQ_M2_C (2523.0f / 32.0f)
-#define SILO_PQ_C1_C (3424.0f / 4096.0f)
-#define SILO_PQ_C2_C (2413.0f / 128.0f)
-#define SILO_PQ_C3_C (2392.0f / 128.0f)
+#define PRAIRIE_PQ_M1_C (2610.0f / 16384.0f)
+#define PRAIRIE_PQ_M2_C (2523.0f / 32.0f)
+#define PRAIRIE_PQ_C1_C (3424.0f / 4096.0f)
+#define PRAIRIE_PQ_C2_C (2413.0f / 128.0f)
+#define PRAIRIE_PQ_C3_C (2392.0f / 128.0f)
 
-static AVOnce silo_fast_math_once = AV_ONCE_INIT;
+static AVOnce prairie_fast_math_once = AV_ONCE_INIT;
 static float k_pq_eotf_tbl[4097];
 static float k_pq_oetf_v_tbl[2049];
 static float k_pow_m1_exp[128];
@@ -200,22 +200,22 @@ static void init_fast_math_tables(void)
 {
     for (int i = 0; i <= 4096; i++) {
         double x = (double)i / 4096.0;
-        double xp = pow(x, 1.0 / (double)SILO_PQ_M2_C);
-        double num = fmax(xp - (double)SILO_PQ_C1_C, 0.0);
-        double den = fmax((double)SILO_PQ_C2_C - (double)SILO_PQ_C3_C * xp, 1e-12);
-        k_pq_eotf_tbl[i] = (float)pow(num / den, 1.0 / (double)SILO_PQ_M1_C);
+        double xp = pow(x, 1.0 / (double)PRAIRIE_PQ_M2_C);
+        double num = fmax(xp - (double)PRAIRIE_PQ_C1_C, 0.0);
+        double den = fmax((double)PRAIRIE_PQ_C2_C - (double)PRAIRIE_PQ_C3_C * xp, 1e-12);
+        k_pq_eotf_tbl[i] = (float)pow(num / den, 1.0 / (double)PRAIRIE_PQ_M1_C);
     }
     for (int i = 0; i <= 2048; i++) {
-        double v = (double)SILO_PQ_C1_C + ((double)i / 2048.0) * (1.0 - (double)SILO_PQ_C1_C);
-        k_pq_oetf_v_tbl[i] = (float)pow(v, (double)SILO_PQ_M2_C);
+        double v = (double)PRAIRIE_PQ_C1_C + ((double)i / 2048.0) * (1.0 - (double)PRAIRIE_PQ_C1_C);
+        k_pq_oetf_v_tbl[i] = (float)pow(v, (double)PRAIRIE_PQ_M2_C);
     }
     for (int e = -64; e < 64; e++) {
-        k_pow_m1_exp[e + 64]    = (float)pow(2.0, (double)e * (double)SILO_PQ_M1_C);
+        k_pow_m1_exp[e + 64]    = (float)pow(2.0, (double)e * (double)PRAIRIE_PQ_M1_C);
         k_pow_inv24_exp[e + 64] = (float)pow(2.0, (double)e / 2.4);
     }
     for (int i = 0; i <= 1024; i++) {
         double m = 1.0 + (double)i / 1024.0;
-        k_pow_m1_mant[i]    = (float)pow(m, (double)SILO_PQ_M1_C);
+        k_pow_m1_mant[i]    = (float)pow(m, (double)PRAIRIE_PQ_M1_C);
         k_pow_inv24_mant[i] = (float)pow(m, 1.0 / 2.4);
     }
 }
@@ -251,11 +251,11 @@ static inline float fast_pq_eotf_10k(float x)
 static inline float fast_pq_oetf_10k(float x)
 {
     if (x <= 0.0f) return 0.0f;
-    float xp = fast_pow_bits(x, SILO_PQ_M1_C, k_pow_m1_exp, k_pow_m1_mant);
-    float v = (SILO_PQ_C1_C + SILO_PQ_C2_C * xp) / (1.0f + SILO_PQ_C3_C * xp);
-    if (v <= SILO_PQ_C1_C) return 0.0f;
+    float xp = fast_pow_bits(x, PRAIRIE_PQ_M1_C, k_pow_m1_exp, k_pow_m1_mant);
+    float v = (PRAIRIE_PQ_C1_C + PRAIRIE_PQ_C2_C * xp) / (1.0f + PRAIRIE_PQ_C3_C * xp);
+    if (v <= PRAIRIE_PQ_C1_C) return 0.0f;
     if (v >= 1.0f)         return 1.0f;
-    float f = (v - SILO_PQ_C1_C) * (2048.0f / (1.0f - SILO_PQ_C1_C));
+    float f = (v - PRAIRIE_PQ_C1_C) * (2048.0f / (1.0f - PRAIRIE_PQ_C1_C));
     int idx = (int)f;
     if (idx >= 2048) return 1.0f;
     float frac = f - (float)idx;
@@ -284,26 +284,26 @@ static inline void fast_ipt2lms(const float ipt[3], float lmspq[3])
     lmspq[2] = ipt[0] + 0.0326151f * ipt[1] - 0.676887f * ipt[2];
 }
 
-static inline float fast_eval_eetf(const SiloColorResolved *r, float x_pq)
+static inline float fast_eval_eetf(const PrairieColorResolved *r, float x_pq)
 {
     float u = x_pq * r->tm_lut_scale + r->tm_lut_offset;
     if (u <= 0.0f) return r->eetf_lut[0];
-    if (u >= 1.0f) return r->eetf_lut[SILO_EETF_LUT_SIZE - 1];
-    float f = u * (float)(SILO_EETF_LUT_SIZE - 1);
+    if (u >= 1.0f) return r->eetf_lut[PRAIRIE_EETF_LUT_SIZE - 1];
+    float f = u * (float)(PRAIRIE_EETF_LUT_SIZE - 1);
     int idx = (int)f;
-    if (idx >= SILO_EETF_LUT_SIZE - 1) return r->eetf_lut[SILO_EETF_LUT_SIZE - 1];
+    if (idx >= PRAIRIE_EETF_LUT_SIZE - 1) return r->eetf_lut[PRAIRIE_EETF_LUT_SIZE - 1];
     float frac = f - (float)idx;
     return r->eetf_lut[idx] + (r->eetf_lut[idx + 1] - r->eetf_lut[idx]) * frac;
 }
 
-static inline float fast_eval_hue_max_c(const SiloColorResolved *r, float hue)
+static inline float fast_eval_hue_max_c(const PrairieColorResolved *r, float hue)
 {
     float u = hue * (0.5f / 3.14159265358979323846f) + 0.5f;
     u -= floorf(u);
-    float f = u * (float)(SILO_HUE_LUT_SIZE - 1);
+    float f = u * (float)(PRAIRIE_HUE_LUT_SIZE - 1);
     int idx = (int)f;
     if (idx < 0) return r->hue_max_c[0];
-    if (idx >= SILO_HUE_LUT_SIZE - 1) return r->hue_max_c[SILO_HUE_LUT_SIZE - 1];
+    if (idx >= PRAIRIE_HUE_LUT_SIZE - 1) return r->hue_max_c[PRAIRIE_HUE_LUT_SIZE - 1];
     float frac = f - (float)idx;
     return r->hue_max_c[idx] + (r->hue_max_c[idx + 1] - r->hue_max_c[idx]) * frac;
 }
@@ -321,29 +321,29 @@ static inline float fast_softclip(float value, float source, float target, float
 }
 
 static inline void fast_sample_gamut_lut(const uint16_t *restrict glut,
-                                         const SiloColorResolved *restrict r,
+                                         const PrairieColorResolved *restrict r,
                                          float ipt[3])
 {
     const float rng = fmaxf(r->gamut_max_pq - r->gamut_min_pq, 1e-6f);
     const float C = sqrtf(ipt[1] * ipt[1] + ipt[2] * ipt[2]);
     const float h = (C > 1e-7f) ? atan2f(ipt[2], ipt[1]) : 0.0f;
 
-    float uI = av_clipf((ipt[0] - r->gamut_min_pq) / rng, 0.0f, 1.0f) * (float)(SILO_GAMUT_LUT_I - 1);
-    float uC = av_clipf(2.0f * C, 0.0f, 1.0f) * (float)(SILO_GAMUT_LUT_C - 1);
-    float uH = av_clipf(h * (0.5f / 3.14159265358979323846f) + 0.5f, 0.0f, 1.0f) * (float)(SILO_GAMUT_LUT_H - 1);
+    float uI = av_clipf((ipt[0] - r->gamut_min_pq) / rng, 0.0f, 1.0f) * (float)(PRAIRIE_GAMUT_LUT_I - 1);
+    float uC = av_clipf(2.0f * C, 0.0f, 1.0f) * (float)(PRAIRIE_GAMUT_LUT_C - 1);
+    float uH = av_clipf(h * (0.5f / 3.14159265358979323846f) + 0.5f, 0.0f, 1.0f) * (float)(PRAIRIE_GAMUT_LUT_H - 1);
 
     int i0 = (int)uI;
     int c0 = (int)uC;
     int h0 = (int)uH;
-    if (i0 >= SILO_GAMUT_LUT_I - 1) i0 = SILO_GAMUT_LUT_I - 2;
-    if (c0 >= SILO_GAMUT_LUT_C - 1) c0 = SILO_GAMUT_LUT_C - 2;
-    if (h0 >= SILO_GAMUT_LUT_H - 1) h0 = SILO_GAMUT_LUT_H - 2;
+    if (i0 >= PRAIRIE_GAMUT_LUT_I - 1) i0 = PRAIRIE_GAMUT_LUT_I - 2;
+    if (c0 >= PRAIRIE_GAMUT_LUT_C - 1) c0 = PRAIRIE_GAMUT_LUT_C - 2;
+    if (h0 >= PRAIRIE_GAMUT_LUT_H - 1) h0 = PRAIRIE_GAMUT_LUT_H - 2;
     float fi = uI - (float)i0;
     float fc = uC - (float)c0;
     float fh = uH - (float)h0;
 
-    const size_t sc = (size_t)SILO_GAMUT_LUT_I * 4;
-    const size_t sh = (size_t)SILO_GAMUT_LUT_C * sc;
+    const size_t sc = (size_t)PRAIRIE_GAMUT_LUT_I * 4;
+    const size_t sh = (size_t)PRAIRIE_GAMUT_LUT_C * sc;
     const uint16_t *p000 = glut + (size_t)h0 * sh + (size_t)c0 * sc + (size_t)i0 * 4;
     const uint16_t *p100 = p000 + 4;
     const uint16_t *p010 = p000 + sc;
@@ -367,7 +367,7 @@ static inline void fast_sample_gamut_lut(const uint16_t *restrict glut,
     ipt[2] -= (32768.0f / 65535.0f);
 }
 
-static inline void fast_eval_from_lms10k(const SiloColorResolved *restrict r,
+static inline void fast_eval_from_lms10k(const PrairieColorResolved *restrict r,
                                          const float lms10k[3],
                                          const uint16_t *restrict gamut_lut,
                                          float *y_out, float *cb_out, float *cr_out)
@@ -397,7 +397,7 @@ static inline void fast_eval_from_lms10k(const SiloColorResolved *restrict r,
     }
 
     float dst_rgb10k[3];
-    if (r->need_gamut_map && r->gamut_mode == SILO_GAMUT_PERCEPTUAL) {
+    if (r->need_gamut_map && r->gamut_mode == PRAIRIE_GAMUT_PERCEPTUAL) {
         if (gamut_lut) {
             fast_sample_gamut_lut(gamut_lut, r, ipt);
             float tmp_pq[3], tmp_lms[3];
@@ -452,20 +452,20 @@ static inline void fast_eval_from_lms10k(const SiloColorResolved *restrict r,
         fast_mat3(r->dst_lms_to_rgb, tmp_lms, dst_rgb10k);
     }
 
-    const float k10k_to_sdr = 10000.0f / SILO_SDR_WHITE_NITS;
+    const float k10k_to_sdr = 10000.0f / PRAIRIE_SDR_WHITE_NITS;
     float rgb_out[3];
     float inv_span = 1.0f / fmaxf(r->dst_max_norm - r->dst_min_norm, 1e-6f);
     for (int c = 0; c < 3; c++) {
         float lin = dst_rgb10k[c] * k10k_to_sdr;
-        if (r->dst_trc == SILO_OUT_TRC_BT1886) {
+        if (r->dst_trc == PRAIRIE_OUT_TRC_BT1886) {
             float v = av_clipf(lin, 0.0f, 1.0f);
             rgb_out[c] = av_clipf(fast_pow_bits(v * r->bt1886_inv_a, 1.0f / 2.4f,
                                                 k_pow_inv24_exp, k_pow_inv24_mant) - r->bt1886_b,
                                   0.0f, 1.0f);
-        } else if (r->dst_trc == SILO_OUT_TRC_BT709) {
+        } else if (r->dst_trc == PRAIRIE_OUT_TRC_BT709) {
             float v = av_clipf((lin - r->dst_min_norm) * inv_span, 0.0f, 1.0f);
             rgb_out[c] = (v < 0.018f) ? (4.5f * v) : (1.099f * powf(v, 0.45f) - 0.099f);
-        } else if (r->dst_trc == SILO_OUT_TRC_SRGB) {
+        } else if (r->dst_trc == PRAIRIE_OUT_TRC_SRGB) {
             float v = av_clipf((lin - r->dst_min_norm) * inv_span, 0.0f, 1.0f);
             rgb_out[c] = (v < 0.0031308f) ? (12.92f * v)
                 : (1.055f * fast_pow_bits(v, 1.0f / 2.4f, k_pow_inv24_exp, k_pow_inv24_mant) - 0.055f);
@@ -482,14 +482,14 @@ static inline void fast_eval_from_lms10k(const SiloColorResolved *restrict r,
     *cr_out = av_clipf(yuv[2] + r->rgb_to_yuv_offset[2], 0.0f, 1.0f);
 }
 
-static inline void fast_eval_ycbcr(const SiloColorResolved *restrict r,
+static inline void fast_eval_ycbcr(const PrairieColorResolved *restrict r,
                                    const uint16_t *restrict gamut_lut,
                                    float y_in, float cb_in, float cr_in,
                                    float *y_out, float *cb_out, float *cr_out)
 {
     if (r->src_is_dovi_ipt) {
         if (!gamut_lut) {
-            silo_color_eval_ycbcr(r, y_in, cb_in, cr_in, y_out, cb_out, cr_out);
+            prairie_color_eval_ycbcr(r, y_in, cb_in, cr_in, y_out, cb_out, cr_out);
             return;
         }
         float sig[3] = {
@@ -499,7 +499,7 @@ static inline void fast_eval_ycbcr(const SiloColorResolved *restrict r,
         };
         float in_s[3] = { sig[0], sig[1], sig[2] };
         for (int c = 0; c < 3; c++) {
-            const SiloDoviComp *comp = &r->dovi.comp[c];
+            const PrairieDoviComp *comp = &r->dovi.comp[c];
             if (comp->num_pivots < 2) {
                 sig[c] = in_s[c];
                 continue;
@@ -557,11 +557,11 @@ static inline void fast_eval_ycbcr(const SiloColorResolved *restrict r,
     rgb_nl[2] += r->yuv_to_rgb_offset[2];
 
     float rgb10k[3];
-    if (r->src_trc == SILO_TRC_PQ) {
+    if (r->src_trc == PRAIRIE_TRC_PQ) {
         rgb10k[0] = fast_pq_eotf_10k(rgb_nl[0]);
         rgb10k[1] = fast_pq_eotf_10k(rgb_nl[1]);
         rgb10k[2] = fast_pq_eotf_10k(rgb_nl[2]);
-    } else if (r->src_trc == SILO_TRC_HLG) {
+    } else if (r->src_trc == PRAIRIE_TRC_HLG) {
         const float b = r->hlg_black_lift;
         const float scale_b = 1.0f - b;
         float e[3];
@@ -576,12 +576,12 @@ static inline void fast_eval_ycbcr(const SiloColorResolved *restrict r,
         float ys = fmaxf(r->src_luma_coeffs[0] * e[0] +
                          r->src_luma_coeffs[1] * e[1] +
                          r->src_luma_coeffs[2] * e[2], 0.0f);
-        float ootf = r->hlg_peak_norm * powf(ys, r->hlg_gamma - 1.0f) * (SILO_SDR_WHITE_NITS / 10000.0f);
+        float ootf = r->hlg_peak_norm * powf(ys, r->hlg_gamma - 1.0f) * (PRAIRIE_SDR_WHITE_NITS / 10000.0f);
         rgb10k[0] = e[0] * ootf;
         rgb10k[1] = e[1] * ootf;
         rgb10k[2] = e[2] * ootf;
     } else {
-        const float sdr_to_10k = SILO_SDR_WHITE_NITS / 10000.0f;
+        const float sdr_to_10k = PRAIRIE_SDR_WHITE_NITS / 10000.0f;
         for (int c = 0; c < 3; c++) {
             float v = av_clipf(rgb_nl[c], 0.0f, 1.0f);
             rgb10k[c] = powf(v, 2.4f) * sdr_to_10k;
@@ -601,16 +601,16 @@ static const int16_t k_bayer4x4_q7[4][4] = {
     { 124,  60, 108,  44 },
 };
 
-static inline void compute_axis_map(const SiloColorResolved *r, int ny, int nc,
-                                    int bit_depth, SiloAxisMap map[3])
+static inline void compute_axis_map(const PrairieColorResolved *r, int ny, int nc,
+                                    int bit_depth, PrairieAxisMap map[3])
 {
     const double max_sample = (double)((1 << bit_depth) - 1);
     const double pow2_b     = (double)(1 << bit_depth);
     const int dims[3] = { ny, nc, nc };
     for (int c = 0; c < 3; c++) {
-        double span = (double)(dims[c] - 1) * 32768.0 * (double)(1 << SILO_AXIS_SHIFT);
+        double span = (double)(dims[c] - 1) * 32768.0 * (double)(1 << PRAIRIE_AXIS_SHIFT);
         map[c].scale_fx  = (int32_t)llround((double)r->lut_scale[c] * span / max_sample);
-        map[c].offset_fx = (int32_t)llround((double)r->lut_offset[c] * span) + (1 << (SILO_AXIS_SHIFT - 1));
+        map[c].offset_fx = (int32_t)llround((double)r->lut_offset[c] * span) + (1 << (PRAIRIE_AXIS_SHIFT - 1));
         map[c].max_fx    = (dims[c] - 1) * 32768 - 1;
 
         double k16 = (double)r->lut_scale[c] * (double)(dims[c] - 1) * 512.0 * pow2_b / max_sample;
@@ -627,13 +627,13 @@ static inline void compute_axis_map(const SiloColorResolved *r, int ny, int nc,
     }
 }
 
-static inline int desc_matches(const SiloFrameColorDesc *a, const SiloFrameColorDesc *b)
+static inline int desc_matches(const PrairieFrameColorDesc *a, const PrairieFrameColorDesc *b)
 {
     if (!a->dovi.active && !b->dovi.active && !a->hdr10p.active && !b->hdr10p.active)
-        return memcmp(a, b, offsetof(SiloFrameColorDesc, hdr10p)) == 0;
+        return memcmp(a, b, offsetof(PrairieFrameColorDesc, hdr10p)) == 0;
     if (a->dovi.active != b->dovi.active || a->hdr10p.active != b->hdr10p.active)
         return 0;
-    if (memcmp(a, b, offsetof(SiloFrameColorDesc, hdr10p)) != 0)
+    if (memcmp(a, b, offsetof(PrairieFrameColorDesc, hdr10p)) != 0)
         return 0;
     if (a->hdr10p.active && memcmp(&a->hdr10p, &b->hdr10p, sizeof(a->hdr10p)) != 0)
         return 0;
@@ -655,7 +655,7 @@ static uint64_t cpu_fnv1a_bytes(const void *data, size_t len)
     return h;
 }
 
-static uint64_t compute_gamut_lut_hash(const SiloColorResolved *r)
+static uint64_t compute_gamut_lut_hash(const PrairieColorResolved *r)
 {
     uint64_t h = 14695981039346656037ULL;
     h ^= cpu_fnv1a_bytes(r->src_lms_to_rgb, sizeof(r->src_lms_to_rgb));
@@ -674,40 +674,40 @@ static uint64_t compute_gamut_lut_hash(const SiloColorResolved *r)
 }
 
 typedef struct GamutLutBuildTask {
-    const SiloColorResolved *resolved;
+    const PrairieColorResolved *resolved;
     uint16_t *glut;
 } GamutLutBuildTask;
 
 static int build_gamut_lut_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_jobs)
 {
     const GamutLutBuildTask *t = (const GamutLutBuildTask *)arg;
-    const SiloColorResolved *r = t->resolved;
-    const int h_start = (SILO_GAMUT_LUT_H * jobnr) / nb_jobs;
-    const int h_end   = (SILO_GAMUT_LUT_H * (jobnr + 1)) / nb_jobs;
+    const PrairieColorResolved *r = t->resolved;
+    const int h_start = (PRAIRIE_GAMUT_LUT_H * jobnr) / nb_jobs;
+    const int h_end   = (PRAIRIE_GAMUT_LUT_H * (jobnr + 1)) / nb_jobs;
     if (h_start >= h_end)
         return 0;
 
     const float pi = 3.14159265358979323846f;
     const float i_min = r->gamut_min_pq, i_span = r->gamut_max_pq - r->gamut_min_pq;
-    const float inv_i = 1.0f / (float)(SILO_GAMUT_LUT_I - 1);
-    const float inv_c = 1.0f / (float)(SILO_GAMUT_LUT_C - 1);
-    const float inv_h = 1.0f / (float)(SILO_GAMUT_LUT_H - 1);
+    const float inv_i = 1.0f / (float)(PRAIRIE_GAMUT_LUT_I - 1);
+    const float inv_c = 1.0f / (float)(PRAIRIE_GAMUT_LUT_C - 1);
+    const float inv_h = 1.0f / (float)(PRAIRIE_GAMUT_LUT_H - 1);
 
     for (int ih = h_start; ih < h_end; ih++) {
         float h = -pi + 2.0f * pi * ((float)ih * inv_h);
         float ch = cosf(h), sh = sinf(h);
         float maxC = fast_eval_hue_max_c(r, h);
 
-        for (int ic = 0; ic < SILO_GAMUT_LUT_C; ic++) {
+        for (int ic = 0; ic < PRAIRIE_GAMUT_LUT_C; ic++) {
             float C = 0.5f * ((float)ic * inv_c);
             float P0 = C * ch, T0 = C * sh;
             float e0 = r->perceptual_deadzone;
             float st = (e0 == 1.0f) ? (C / maxC < 1.0f ? 0.0f : 1.0f)
                                     : av_clipf((C / maxC - e0) / (1.0f - e0), 0.0f, 1.0f);
             float k = st * st * (3.0f - 2.0f * st) * r->perceptual_strength;
-            uint16_t *row = t->glut + ((size_t)ih * SILO_GAMUT_LUT_C + (size_t)ic) * SILO_GAMUT_LUT_I * 4;
+            uint16_t *row = t->glut + ((size_t)ih * PRAIRIE_GAMUT_LUT_C + (size_t)ic) * PRAIRIE_GAMUT_LUT_I * 4;
 
-            for (int ii = 0; ii < SILO_GAMUT_LUT_I; ii++) {
+            for (int ii = 0; ii < PRAIRIE_GAMUT_LUT_I; ii++) {
                 float I0 = i_min + ((float)ii * inv_i) * i_span;
                 float ipt[3] = { I0, P0, T0 };
                 float tmp_pq[3], tmp_lms[3], src_rgb[3], dst_lms[3], dst_pq[3], mapped[3];
@@ -757,10 +757,10 @@ static int build_gamut_lut_slice(AVFilterContext *ctx, void *arg, int jobnr, int
     return 0;
 }
 
-static int ensure_cpu_gamut_lut(AVFilterContext *ctx, const SiloColorResolved *r)
+static int ensure_cpu_gamut_lut(AVFilterContext *ctx, const PrairieColorResolved *r)
 {
-    SiloTonemapContext *s = ctx->priv;
-    if (!r->need_gamut_map || r->gamut_mode != SILO_GAMUT_PERCEPTUAL)
+    PrairieTonemapContext *s = ctx->priv;
+    if (!r->need_gamut_map || r->gamut_mode != PRAIRIE_GAMUT_PERCEPTUAL)
         return 0;
 
     uint64_t ghash = compute_gamut_lut_hash(r);
@@ -768,7 +768,7 @@ static int ensure_cpu_gamut_lut(AVFilterContext *ctx, const SiloColorResolved *r
         return 0;
 
     if (!s->gamut_lut) {
-        size_t elems = (size_t)SILO_GAMUT_LUT_I * SILO_GAMUT_LUT_C * SILO_GAMUT_LUT_H * 4;
+        size_t elems = (size_t)PRAIRIE_GAMUT_LUT_I * PRAIRIE_GAMUT_LUT_C * PRAIRIE_GAMUT_LUT_H * 4;
         s->gamut_lut = av_malloc(elems * sizeof(uint16_t));
         if (!s->gamut_lut)
             return AVERROR(ENOMEM);
@@ -778,7 +778,7 @@ static int ensure_cpu_gamut_lut(AVFilterContext *ctx, const SiloColorResolved *r
         .resolved = r,
         .glut     = s->gamut_lut,
     };
-    int nb_jobs = FFMIN(SILO_GAMUT_LUT_H, ff_filter_get_nb_threads(ctx));
+    int nb_jobs = FFMIN(PRAIRIE_GAMUT_LUT_H, ff_filter_get_nb_threads(ctx));
     if (nb_jobs < 1)
         nb_jobs = 1;
     ff_filter_execute(ctx, build_gamut_lut_slice, &gtask, NULL, nb_jobs);
@@ -791,7 +791,7 @@ static int ensure_cpu_gamut_lut(AVFilterContext *ctx, const SiloColorResolved *r
 /* ---- Parallel 3D LUT builder ---- */
 
 typedef struct LutBuildTask {
-    const SiloColorResolved *resolved;
+    const PrairieColorResolved *resolved;
     const uint16_t *gamut_lut;
     uint16_t *lut64;
     int ny;
@@ -801,7 +801,7 @@ typedef struct LutBuildTask {
 
 /* Round toward zero to half-float precision (valid above the half subnormal range, i.e. for
  * the [0, 1] colour values used here). The reference keeps its results in 16-bit float targets. */
-static inline float silo_trunc_half_f(float f)
+static inline float prairie_trunc_half_f(float f)
 {
     union { float f; uint32_t u; } v = { .f = f };
     if (f < 6.2e-5f)
@@ -813,7 +813,7 @@ static inline float silo_trunc_half_f(float f)
 static int build_lut_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_jobs)
 {
     const LutBuildTask *t = (const LutBuildTask *)arg;
-    const SiloColorResolved *r = t->resolved;
+    const PrairieColorResolved *r = t->resolved;
     const int y_start = (t->ny * jobnr) / nb_jobs;
     const int y_end   = (t->ny * (jobnr + 1)) / nb_jobs;
     if (y_start >= y_end)
@@ -836,9 +836,9 @@ static int build_lut_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_jo
                     fast_mat3(r->src_rgb_to_lms, rgb10k, lms10k);
                     float oy, ocb, ocr;
                     fast_eval_from_lms10k(r, lms10k, t->gamut_lut, &oy, &ocb, &ocr);
-                    row[ig * 4 + 0] = (uint16_t)(silo_trunc_half_f(av_clipf(oy,  0.0f, 1.0f)) * 32640.0f + 0.5f);
-                    row[ig * 4 + 1] = (uint16_t)(silo_trunc_half_f(av_clipf(ocb, 0.0f, 1.0f)) * 32640.0f + 0.5f);
-                    row[ig * 4 + 2] = (uint16_t)(silo_trunc_half_f(av_clipf(ocr, 0.0f, 1.0f)) * 32640.0f + 0.5f);
+                    row[ig * 4 + 0] = (uint16_t)(prairie_trunc_half_f(av_clipf(oy,  0.0f, 1.0f)) * 32640.0f + 0.5f);
+                    row[ig * 4 + 1] = (uint16_t)(prairie_trunc_half_f(av_clipf(ocb, 0.0f, 1.0f)) * 32640.0f + 0.5f);
+                    row[ig * 4 + 2] = (uint16_t)(prairie_trunc_half_f(av_clipf(ocr, 0.0f, 1.0f)) * 32640.0f + 0.5f);
                     row[ig * 4 + 3] = 0;
                 }
             }
@@ -859,9 +859,9 @@ static int build_lut_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_jo
                 float cb = cb0 + ((float)icb * inv_c) * cb_span;
                 float oy, ocb, ocr;
                 fast_eval_ycbcr(r, t->gamut_lut, y, cb, cr, &oy, &ocb, &ocr);
-                row[icb * 4 + 0] = (uint16_t)(silo_trunc_half_f(av_clipf(oy,  0.0f, 1.0f)) * 32640.0f + 0.5f);
-                row[icb * 4 + 1] = (uint16_t)(silo_trunc_half_f(av_clipf(ocb, 0.0f, 1.0f)) * 32640.0f + 0.5f);
-                row[icb * 4 + 2] = (uint16_t)(silo_trunc_half_f(av_clipf(ocr, 0.0f, 1.0f)) * 32640.0f + 0.5f);
+                row[icb * 4 + 0] = (uint16_t)(prairie_trunc_half_f(av_clipf(oy,  0.0f, 1.0f)) * 32640.0f + 0.5f);
+                row[icb * 4 + 1] = (uint16_t)(prairie_trunc_half_f(av_clipf(ocb, 0.0f, 1.0f)) * 32640.0f + 0.5f);
+                row[icb * 4 + 2] = (uint16_t)(prairie_trunc_half_f(av_clipf(ocr, 0.0f, 1.0f)) * 32640.0f + 0.5f);
                 row[icb * 4 + 3] = 0;
             }
         }
@@ -869,8 +869,8 @@ static int build_lut_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_jo
     return 0;
 }
 
-static void resolve_lut_dims(const SiloTonemapOptions *opt, int use_mitchell_scaled,
-                             const SiloFrameColorDesc *desc, int *out_ny, int *out_nc)
+static void resolve_lut_dims(const PrairieTonemapOptions *opt, int use_mitchell_scaled,
+                             const PrairieFrameColorDesc *desc, int *out_ny, int *out_nc)
 {
     if (opt->lut_size >= 17) {
         int n = av_clip(opt->lut_size, 17, 65);
@@ -879,14 +879,14 @@ static void resolve_lut_dims(const SiloTonemapOptions *opt, int use_mitchell_sca
         return;
     }
     switch (opt->quality) {
-    case SILO_QUALITY_FAST:
+    case PRAIRIE_QUALITY_FAST:
         /* 39^3 = 59,319 entries (474 KB, L2-resident): largest odd cube fitting
          * in 16-bit indices (<= 65,535) with neutral chroma on exact center node 19
          * and zero power-of-2 cache-set aliasing. */
         *out_ny = 39;
         *out_nc = 39;
         break;
-    case SILO_QUALITY_ULTRA:
+    case PRAIRIE_QUALITY_ULTRA:
         if (use_mitchell_scaled && desc && !desc->hdr10p.active && !desc->dovi.active) {
             *out_ny = 97;
             *out_nc = 97;
@@ -895,7 +895,7 @@ static void resolve_lut_dims(const SiloTonemapOptions *opt, int use_mitchell_sca
             *out_nc = 65;
         }
         break;
-    case SILO_QUALITY_HIGH:
+    case PRAIRIE_QUALITY_HIGH:
     default:
         *out_ny = 65;
         *out_nc = 65;
@@ -903,17 +903,17 @@ static void resolve_lut_dims(const SiloTonemapOptions *opt, int use_mitchell_sca
     }
 }
 
-static int get_or_build_lut(AVFilterContext *ctx, const SiloFrameColorDesc *desc,
-                            SiloLutCacheEntry **out_entry)
+static int get_or_build_lut(AVFilterContext *ctx, const PrairieFrameColorDesc *desc,
+                            PrairieLutCacheEntry **out_entry)
 {
-    SiloTonemapContext *s = ctx->priv;
+    PrairieTonemapContext *s = ctx->priv;
     int ny, nc;
     resolve_lut_dims(&s->opt, s->use_mitchell_scaled, desc, &ny, &nc);
 
     const int want_dovi_pq_in = (s->use_mitchell_scaled && !s->balanced && desc->dovi.active && desc->dovi.profile == 5);
 
-    for (int i = 0; i < SILO_LUT_CACHE_SLOTS; i++) {
-        SiloLutCacheEntry *e = &s->cache[i];
+    for (int i = 0; i < PRAIRIE_LUT_CACHE_SLOTS; i++) {
+        PrairieLutCacheEntry *e = &s->cache[i];
         if (e->valid && e->ny == ny && e->nc == nc &&
             e->is_dovi_pq_rgb_in == want_dovi_pq_in && e->lut64 != NULL &&
             desc_matches(&e->desc, desc)) {
@@ -923,8 +923,8 @@ static int get_or_build_lut(AVFilterContext *ctx, const SiloFrameColorDesc *desc
         }
     }
 
-    SiloColorResolved resolved;
-    silo_color_resolve(&s->color_state, desc, &resolved);
+    PrairieColorResolved resolved;
+    prairie_color_resolve(&s->color_state, desc, &resolved);
 
     /*
      * Snap limited-range LUT endpoints to exact ITU-R legal black/white and
@@ -933,7 +933,7 @@ static int get_or_build_lut(AVFilterContext *ctx, const SiloFrameColorDesc *desc
      * lift, and neutral chroma (Cb=Cr=512) lands on the exact center node
      * (N-1)/2 for odd grid sizes.
      */
-    if (!resolved.src_is_dovi_ipt && desc->src_range == SILO_RANGE_LIMITED) {
+    if (!resolved.src_is_dovi_ipt && desc->src_range == PRAIRIE_RANGE_LIMITED) {
         int bd = desc->src_bit_depth >= 8 ? desc->src_bit_depth : 10;
         float maxv = (float)((1 << bd) - 1);
         float cmin = (float)(16 << (bd - 8)) / maxv;
@@ -946,13 +946,13 @@ static int get_or_build_lut(AVFilterContext *ctx, const SiloFrameColorDesc *desc
             resolved.lut_scale[c]  = 1.0f / (resolved.lut_max[c] - resolved.lut_min[c]);
             resolved.lut_offset[c] = -resolved.lut_min[c] * resolved.lut_scale[c];
         }
-        silo_color_rehash(&resolved);
+        prairie_color_rehash(&resolved);
     }
 
     int is_dovi_pq_rgb_in = (s->use_mitchell_scaled && !s->balanced && resolved.src_is_dovi_ipt);
 
-    for (int i = 0; i < SILO_LUT_CACHE_SLOTS; i++) {
-        SiloLutCacheEntry *e = &s->cache[i];
+    for (int i = 0; i < PRAIRIE_LUT_CACHE_SLOTS; i++) {
+        PrairieLutCacheEntry *e = &s->cache[i];
         if (e->valid && e->ny == ny && e->nc == nc && e->hash == resolved.hash &&
             e->is_dovi_pq_rgb_in == is_dovi_pq_rgb_in && e->lut64 != NULL) {
             e->desc = *desc;
@@ -964,7 +964,7 @@ static int get_or_build_lut(AVFilterContext *ctx, const SiloFrameColorDesc *desc
 
     int victim = 0;
     uint64_t oldest = UINT64_MAX;
-    for (int i = 0; i < SILO_LUT_CACHE_SLOTS; i++) {
+    for (int i = 0; i < PRAIRIE_LUT_CACHE_SLOTS; i++) {
         if (!s->cache[i].valid) {
             victim = i;
             break;
@@ -975,7 +975,7 @@ static int get_or_build_lut(AVFilterContext *ctx, const SiloFrameColorDesc *desc
         }
     }
 
-    SiloLutCacheEntry *slot = &s->cache[victim];
+    PrairieLutCacheEntry *slot = &s->cache[victim];
     int gret = ensure_cpu_gamut_lut(ctx, &resolved);
     if (gret < 0)
         return gret;
@@ -995,7 +995,7 @@ static int get_or_build_lut(AVFilterContext *ctx, const SiloFrameColorDesc *desc
 
         LutBuildTask task = {
             .resolved          = &resolved,
-            .gamut_lut         = (resolved.need_gamut_map && resolved.gamut_mode == SILO_GAMUT_PERCEPTUAL) ? s->gamut_lut : NULL,
+            .gamut_lut         = (resolved.need_gamut_map && resolved.gamut_mode == PRAIRIE_GAMUT_PERCEPTUAL) ? s->gamut_lut : NULL,
             .lut64             = slot->lut64,
             .ny                = ny,
             .nc                = nc,
@@ -1024,13 +1024,13 @@ static int get_or_build_lut(AVFilterContext *ctx, const SiloFrameColorDesc *desc
 
 static inline void eval_tetra_scalar(const uint16_t *restrict lut64,
                                      int sy, int scr,
-                                     const SiloAxisMap map[3],
+                                     const PrairieAxisMap map[3],
                                      int y_s, int cb_s, int cr_s,
                                      int *out_y, int *out_cb, int *out_cr)
 {
-    int32_t py  = (y_s  * map[0].scale_fx + map[0].offset_fx) >> SILO_AXIS_SHIFT;
-    int32_t pcb = (cb_s * map[1].scale_fx + map[1].offset_fx) >> SILO_AXIS_SHIFT;
-    int32_t pcr = (cr_s * map[2].scale_fx + map[2].offset_fx) >> SILO_AXIS_SHIFT;
+    int32_t py  = (y_s  * map[0].scale_fx + map[0].offset_fx) >> PRAIRIE_AXIS_SHIFT;
+    int32_t pcb = (cb_s * map[1].scale_fx + map[1].offset_fx) >> PRAIRIE_AXIS_SHIFT;
+    int32_t pcr = (cr_s * map[2].scale_fx + map[2].offset_fx) >> PRAIRIE_AXIS_SHIFT;
 
     if (py  < 0) py  = 0; else if (py  > map[0].max_fx) py  = map[0].max_fx;
     if (pcb < 0) pcb = 0; else if (pcb > map[1].max_fx) pcb = map[1].max_fx;
@@ -1139,7 +1139,7 @@ typedef struct RowParams {
     int sy;
     int scr;
     int lut_total;
-    SiloAxisMap map[3];
+    PrairieAxisMap map[3];
     enum AVPixelFormat in_fmt;
     enum AVPixelFormat out_fmt;
     int chroma_fast;
@@ -1283,7 +1283,7 @@ static void process_row_pair_scalar_tail(const RowParams *p,
  * - Parallel non-dependent vmovsd + vunpcklpd pairs unlock full 3-load/cycle
  *   throughput (~150-205 fps per single Zen 5 core on 4K!).
  * ========================================================================== */
-#if defined(SILO_HAVE_X86_SIMD)
+#if defined(PRAIRIE_HAVE_X86_SIMD)
 
 static const int16_t k_avx512_bcast0[32] __attribute__((aligned(64))) = {
      0, 0, 0, 0,  1, 1, 1, 1,  2, 2, 2, 2,  3, 3, 3, 3,
@@ -1327,7 +1327,7 @@ static const int16_t k_avx512_dup_pairs16[32] __attribute__((aligned(64))) = {
 };
 
 /* Parallel non-dependent vmovsd + vunpcklpd with packed 64-bit index reads */
-static SILO_ALWAYS_INLINE SILO_TARGET_AVX512 void
+static PRAIRIE_ALWAYS_INLINE PRAIRIE_TARGET_AVX512 void
 avx512_load8_pair_u16(const uint64_t *restrict lut, const uint64_t *restrict lut_all,
                       const uint16_t *restrict idx, __m512i *out_c0, __m512i *out_c3)
 {
@@ -1356,7 +1356,7 @@ avx512_load8_pair_u16(const uint64_t *restrict lut, const uint64_t *restrict lut
     *out_c3 = _mm512_inserti64x4(_mm512_castsi256_si512(lo3), hi3, 1);
 }
 
-static SILO_ALWAYS_INLINE SILO_TARGET_AVX512 __m512i
+static PRAIRIE_ALWAYS_INLINE PRAIRIE_TARGET_AVX512 __m512i
 avx512_load8_one_u16(const uint64_t *restrict lut, const uint16_t *restrict idx)
 {
     uint64_t q0 = *(const uint64_t *)(idx + 0);
@@ -1370,7 +1370,7 @@ avx512_load8_one_u16(const uint64_t *restrict lut, const uint16_t *restrict idx)
     return _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
 }
 
-static SILO_ALWAYS_INLINE SILO_TARGET_AVX512 void
+static PRAIRIE_ALWAYS_INLINE PRAIRIE_TARGET_AVX512 void
 avx512_load8_pair_u32(const uint64_t *restrict lut, const uint64_t *restrict lut_all,
                       const uint32_t *restrict idx, __m512i *out_c0, __m512i *out_c3)
 {
@@ -1403,7 +1403,7 @@ avx512_load8_pair_u32(const uint64_t *restrict lut, const uint64_t *restrict lut
     *out_c3 = _mm512_inserti64x4(_mm512_castsi256_si512(lo3), hi3, 1);
 }
 
-static SILO_ALWAYS_INLINE SILO_TARGET_AVX512 __m512i
+static PRAIRIE_ALWAYS_INLINE PRAIRIE_TARGET_AVX512 __m512i
 avx512_load8_one_u32(const uint64_t *restrict lut, const uint32_t *restrict idx)
 {
     uint64_t q0 = *(const uint64_t *)(idx + 0);
@@ -1420,7 +1420,7 @@ avx512_load8_one_u32(const uint64_t *restrict lut, const uint32_t *restrict idx)
 }
 
 #define DEFINE_AVX512_INTERP8(SFX, IDX_T) \
-static SILO_ALWAYS_INLINE SILO_TARGET_AVX512 __m512i \
+static PRAIRIE_ALWAYS_INLINE PRAIRIE_TARGET_AVX512 __m512i \
 avx512_interp8_##SFX(const uint64_t *restrict lut, const uint64_t *restrict lut_all, \
                      const IDX_T *restrict b0, const IDX_T *restrict b1, const IDX_T *restrict b2, \
                      __m512i f1_32, __m512i f2_32, __m512i f3_32, __m512i bcast_perm) \
@@ -1441,7 +1441,7 @@ avx512_interp8_##SFX(const uint64_t *restrict lut, const uint64_t *restrict lut_
 DEFINE_AVX512_INTERP8(u16, uint16_t)
 DEFINE_AVX512_INTERP8(u32, uint32_t)
 
-static SILO_ALWAYS_INLINE SILO_TARGET_AVX512 __m512i
+static PRAIRIE_ALWAYS_INLINE PRAIRIE_TARGET_AVX512 __m512i
 avx512_map32_q9(__m512i s32, int shift_bits, __m512i k16, __m512i neg_off16, __m512i max_q9)
 {
     __m512i shifted = _mm512_slli_epi16(s32, shift_bits);
@@ -1450,7 +1450,7 @@ avx512_map32_q9(__m512i s32, int shift_bits, __m512i k16, __m512i neg_off16, __m
     return _mm512_min_epu16(sub, max_q9);
 }
 
-static SILO_ALWAYS_INLINE SILO_TARGET_AVX512 __m128i
+static PRAIRIE_ALWAYS_INLINE PRAIRIE_TARGET_AVX512 __m128i
 avx512_map8_q9(__m128i s8, int shift_bits, __m128i k16, __m128i neg_off16, __m128i max_q9)
 {
     __m128i shifted = _mm_slli_epi16(s8, shift_bits);
@@ -1459,24 +1459,24 @@ avx512_map8_q9(__m128i s8, int shift_bits, __m128i k16, __m128i neg_off16, __m12
     return _mm_min_epu16(sub, max_q9);
 }
 
-static SILO_ALWAYS_INLINE SILO_TARGET_AVX512 __m256i
+static PRAIRIE_ALWAYS_INLINE PRAIRIE_TARGET_AVX512 __m256i
 avx512_load_y16_k(const uint8_t *restrict row, int x, int in_kind)
 {
-    if (in_kind == SILO_IN_420P10)
+    if (in_kind == PRAIRIE_IN_420P10)
         return _mm256_loadu_si256((const __m256i *)((const uint16_t *)row + x));
-    if (in_kind == SILO_IN_P010)
+    if (in_kind == PRAIRIE_IN_P010)
         return _mm256_srli_epi16(_mm256_loadu_si256((const __m256i *)((const uint16_t *)row + x)), 6);
     return _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(row + x)));
 }
 
-static SILO_ALWAYS_INLINE SILO_TARGET_AVX512 void
+static PRAIRIE_ALWAYS_INLINE PRAIRIE_TARGET_AVX512 void
 avx512_load_uv8_k(const uint8_t *restrict u_row, const uint8_t *restrict v_row, int cx,
                   int in_kind, __m128i *out_u, __m128i *out_v)
 {
-    if (in_kind == SILO_IN_420P10) {
+    if (in_kind == PRAIRIE_IN_420P10) {
         *out_u = _mm_loadu_si128((const __m128i *)((const uint16_t *)u_row + cx));
         *out_v = _mm_loadu_si128((const __m128i *)((const uint16_t *)v_row + cx));
-    } else if (in_kind == SILO_IN_P010) {
+    } else if (in_kind == PRAIRIE_IN_P010) {
         __m256i uv = _mm256_srli_epi16(_mm256_loadu_si256((const __m256i *)((const uint16_t *)u_row + cx * 2)), 6);
         const __m256i deint = _mm256_setr_epi8(
             0,1, 4,5, 8,9, 12,13, 2,3, 6,7, 10,11, 14,15,
@@ -1486,7 +1486,7 @@ avx512_load_uv8_k(const uint8_t *restrict u_row, const uint8_t *restrict v_row, 
         __m128i hi = _mm256_extracti128_si256(s, 1);
         *out_u = _mm_unpacklo_epi64(lo, hi);
         *out_v = _mm_unpackhi_epi64(lo, hi);
-    } else if (in_kind == SILO_IN_NV12) {
+    } else if (in_kind == PRAIRIE_IN_NV12) {
         __m128i uv = _mm_loadu_si128((const __m128i *)(u_row + cx * 2));
         const __m128i shuf = _mm_setr_epi8(0,2,4,6,8,10,12,14, 1,3,5,7,9,11,13,15);
         __m128i s = _mm_shuffle_epi8(uv, shuf);
@@ -1498,7 +1498,7 @@ avx512_load_uv8_k(const uint8_t *restrict u_row, const uint8_t *restrict v_row, 
     }
 }
 
-static SILO_ALWAYS_INLINE SILO_TARGET_AVX512 __m256i
+static PRAIRIE_ALWAYS_INLINE PRAIRIE_TARGET_AVX512 __m256i
 avx512_h_upsample_8_to_16(__m128i c0, __m128i c1)
 {
     __m128i mid = _mm_avg_epu16(c0, c1);
@@ -1507,7 +1507,7 @@ avx512_h_upsample_8_to_16(__m128i c0, __m128i c1)
     return _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
 }
 
-static SILO_ALWAYS_INLINE SILO_TARGET_AVX512 __m128i
+static PRAIRIE_ALWAYS_INLINE PRAIRIE_TARGET_AVX512 __m128i
 avx512_v_blend_3_1(__m128i cur, __m128i adj)
 {
     __m128i sum = _mm_add_epi16(_mm_add_epi16(_mm_slli_epi16(cur, 1), cur),
@@ -1515,7 +1515,7 @@ avx512_v_blend_3_1(__m128i cur, __m128i adj)
     return _mm_srli_epi16(sum, 2);
 }
 
-static SILO_ALWAYS_INLINE SILO_TARGET_AVX512 void
+static PRAIRIE_ALWAYS_INLINE PRAIRIE_TARGET_AVX512 void
 process_row_pair_avx512_tmpl(const RowParams *restrict p,
                              const uint8_t *restrict src_y0, const uint8_t *restrict src_y1,
                              const uint8_t *restrict src_u_prev, const uint8_t *restrict src_u_cur, const uint8_t *restrict src_u_next,
@@ -1529,8 +1529,8 @@ process_row_pair_avx512_tmpl(const RowParams *restrict p,
     const int cw_simd = (cw > 8) ? ((cw - 1) & ~7) : 0;
     const uint64_t *restrict lut64     = (const uint64_t *)p->lut64;
     const uint64_t *restrict lut64_all = lut64 + (size_t)(p->sy + p->scr + 1);
-    const int shift_bits = (in_kind == SILO_IN_420P10 && p->in_fmt == AV_PIX_FMT_YUV420P12LE)
-                         ? 4 : ((in_kind == SILO_IN_420P8 || in_kind == SILO_IN_NV12) ? 8 : 6);
+    const int shift_bits = (in_kind == PRAIRIE_IN_420P10 && p->in_fmt == AV_PIX_FMT_YUV420P12LE)
+                         ? 4 : ((in_kind == PRAIRIE_IN_420P8 || in_kind == PRAIRIE_IN_NV12) ? 8 : 6);
 
     const __m512i y_k16   = _mm512_set1_epi16((short)p->map[0].k_u16);
     const __m512i y_off16 = _mm512_set1_epi16((short)p->map[0].neg_off16);
@@ -1816,7 +1816,7 @@ process_row_pair_avx512_tmpl(const RowParams *restrict p,
 }
 
 #define DEFINE_AVX512_SPEC(name, in_kind, is_nv12, fast_c, cosited_c, idx16) \
-static SILO_TARGET_AVX512 void name( \
+static PRAIRIE_TARGET_AVX512 void name( \
     const RowParams *restrict p, \
     const uint8_t *restrict src_y0, const uint8_t *restrict src_y1, \
     const uint8_t *restrict src_u_prev, const uint8_t *restrict src_u_cur, const uint8_t *restrict src_u_next, \
@@ -1831,16 +1831,16 @@ static SILO_TARGET_AVX512 void name( \
                                  (in_kind), (is_nv12), (fast_c), (cosited_c), 0, 0, (idx16)); \
 }
 
-DEFINE_AVX512_SPEC(avx512_420p10_420p_fast_u16, SILO_IN_420P10, 0, 1, 0, 1)
-DEFINE_AVX512_SPEC(avx512_420p10_420p_fast_u32, SILO_IN_420P10, 0, 1, 0, 0)
-DEFINE_AVX512_SPEC(avx512_420p10_420p_high_u16, SILO_IN_420P10, 0, 0, 1, 1)
-DEFINE_AVX512_SPEC(avx512_420p10_420p_high_u32, SILO_IN_420P10, 0, 0, 1, 0)
-DEFINE_AVX512_SPEC(avx512_420p10_nv12_fast_u16, SILO_IN_420P10, 1, 1, 0, 1)
-DEFINE_AVX512_SPEC(avx512_420p10_nv12_high_u32, SILO_IN_420P10, 1, 0, 1, 0)
-DEFINE_AVX512_SPEC(avx512_p010_nv12_fast_u16,   SILO_IN_P010,   1, 1, 0, 1)
-DEFINE_AVX512_SPEC(avx512_p010_nv12_high_u32,   SILO_IN_P010,   1, 0, 1, 0)
+DEFINE_AVX512_SPEC(avx512_420p10_420p_fast_u16, PRAIRIE_IN_420P10, 0, 1, 0, 1)
+DEFINE_AVX512_SPEC(avx512_420p10_420p_fast_u32, PRAIRIE_IN_420P10, 0, 1, 0, 0)
+DEFINE_AVX512_SPEC(avx512_420p10_420p_high_u16, PRAIRIE_IN_420P10, 0, 0, 1, 1)
+DEFINE_AVX512_SPEC(avx512_420p10_420p_high_u32, PRAIRIE_IN_420P10, 0, 0, 1, 0)
+DEFINE_AVX512_SPEC(avx512_420p10_nv12_fast_u16, PRAIRIE_IN_420P10, 1, 1, 0, 1)
+DEFINE_AVX512_SPEC(avx512_420p10_nv12_high_u32, PRAIRIE_IN_420P10, 1, 0, 1, 0)
+DEFINE_AVX512_SPEC(avx512_p010_nv12_fast_u16,   PRAIRIE_IN_P010,   1, 1, 0, 1)
+DEFINE_AVX512_SPEC(avx512_p010_nv12_high_u32,   PRAIRIE_IN_P010,   1, 0, 1, 0)
 
-static SILO_TARGET_AVX512 void
+static PRAIRIE_TARGET_AVX512 void
 avx512_generic(const RowParams *restrict p,
                const uint8_t *restrict src_y0, const uint8_t *restrict src_y1,
                const uint8_t *restrict src_u_prev, const uint8_t *restrict src_u_cur, const uint8_t *restrict src_u_next,
@@ -1848,10 +1848,10 @@ avx512_generic(const RowParams *restrict p,
                uint8_t *restrict dst_y0, uint8_t *restrict dst_y1,
                uint8_t *restrict dst_u, uint8_t *restrict dst_v)
 {
-    int in_kind = SILO_IN_420P10;
-    if (p->in_fmt == AV_PIX_FMT_P010LE) in_kind = SILO_IN_P010;
-    else if (p->in_fmt == AV_PIX_FMT_NV12) in_kind = SILO_IN_NV12;
-    else if (p->in_fmt == AV_PIX_FMT_YUV420P) in_kind = SILO_IN_420P8;
+    int in_kind = PRAIRIE_IN_420P10;
+    if (p->in_fmt == AV_PIX_FMT_P010LE) in_kind = PRAIRIE_IN_P010;
+    else if (p->in_fmt == AV_PIX_FMT_NV12) in_kind = PRAIRIE_IN_NV12;
+    else if (p->in_fmt == AV_PIX_FMT_YUV420P) in_kind = PRAIRIE_IN_420P8;
     process_row_pair_avx512_tmpl(p, src_y0, src_y1,
                                  src_u_prev, src_u_cur, src_u_next,
                                  src_v_prev, src_v_cur, src_v_next,
@@ -1923,7 +1923,7 @@ static void process_row_pair_avx512(const RowParams *restrict p,
  * AVX2 2x2-Quad Tetrahedral Kernel (8 pixels / 4 quads per strip)
  * ========================================================================== */
 
-static SILO_ALWAYS_INLINE SILO_TARGET_AVX2 void
+static PRAIRIE_ALWAYS_INLINE PRAIRIE_TARGET_AVX2 void
 avx2_load4_pair_u32(const uint64_t *restrict lut, const uint64_t *restrict lut_all,
                     const uint32_t *restrict idx, __m256i *out_c0, __m256i *out_c3)
 {
@@ -1939,7 +1939,7 @@ avx2_load4_pair_u32(const uint64_t *restrict lut, const uint64_t *restrict lut_a
     *out_c3 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_castpd_si128(a3)), _mm_castpd_si128(b3), 1);
 }
 
-static SILO_ALWAYS_INLINE SILO_TARGET_AVX2 __m256i
+static PRAIRIE_ALWAYS_INLINE PRAIRIE_TARGET_AVX2 __m256i
 avx2_load4_one_u32(const uint64_t *restrict lut, const uint32_t *restrict idx)
 {
     uint64_t q0 = *(const uint64_t *)(idx + 0);
@@ -1949,17 +1949,17 @@ avx2_load4_one_u32(const uint64_t *restrict lut, const uint32_t *restrict idx)
     return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_castpd_si128(a)), _mm_castpd_si128(b), 1);
 }
 
-static SILO_ALWAYS_INLINE SILO_TARGET_AVX2 __m256i
+static PRAIRIE_ALWAYS_INLINE PRAIRIE_TARGET_AVX2 __m256i
 avx2_map_axis_8(__m128i samples8, __m256i v_scale, __m256i v_off, __m256i v_max)
 {
     __m256i s32 = _mm256_cvtepu16_epi32(samples8);
     __m256i pos = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(s32, v_scale), v_off),
-                                    SILO_AXIS_SHIFT);
+                                    PRAIRIE_AXIS_SHIFT);
     pos = _mm256_max_epi32(pos, _mm256_setzero_si256());
     return _mm256_min_epi32(pos, v_max);
 }
 
-static SILO_ALWAYS_INLINE SILO_TARGET_AVX2 __m256i
+static PRAIRIE_ALWAYS_INLINE PRAIRIE_TARGET_AVX2 __m256i
 avx2_bcast_f4(__m128i f4)
 {
     __m256i dup = _mm256_broadcastq_epi64(f4);
@@ -1969,7 +1969,7 @@ avx2_bcast_f4(__m128i f4)
     return _mm256_shuffle_epi8(dup, shuf);
 }
 
-static SILO_ALWAYS_INLINE SILO_TARGET_AVX2 void
+static PRAIRIE_ALWAYS_INLINE PRAIRIE_TARGET_AVX2 void
 avx2_eval_row8(const uint64_t *restrict lut64, const uint64_t *restrict lut64_all,
                __m256i py8, __m256i c_base8, __m256i fcb8, __m256i fcr8,
                __m256i v_sy, __m256i v_scr, __m256i v_scb,
@@ -2034,7 +2034,7 @@ avx2_eval_row8(const uint64_t *restrict lut64, const uint64_t *restrict lut64_al
     }
 }
 
-static SILO_ALWAYS_INLINE SILO_TARGET_AVX2 __m128i
+static PRAIRIE_ALWAYS_INLINE PRAIRIE_TARGET_AVX2 __m128i
 avx2_load_y8(const uint8_t *restrict row, int x, enum AVPixelFormat fmt)
 {
     if (fmt == AV_PIX_FMT_YUV420P10LE || fmt == AV_PIX_FMT_YUV420P12LE)
@@ -2044,7 +2044,7 @@ avx2_load_y8(const uint8_t *restrict row, int x, enum AVPixelFormat fmt)
     return _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)(row + x)));
 }
 
-static SILO_ALWAYS_INLINE SILO_TARGET_AVX2 void
+static PRAIRIE_ALWAYS_INLINE PRAIRIE_TARGET_AVX2 void
 avx2_load_uv4(const uint8_t *restrict u_row, const uint8_t *restrict v_row, int cx,
               enum AVPixelFormat fmt, __m128i *out_u, __m128i *out_v)
 {
@@ -2073,7 +2073,7 @@ avx2_load_uv4(const uint8_t *restrict u_row, const uint8_t *restrict v_row, int 
     }
 }
 
-static SILO_ALWAYS_INLINE SILO_TARGET_AVX2 __m128i
+static PRAIRIE_ALWAYS_INLINE PRAIRIE_TARGET_AVX2 __m128i
 avx2_extract_y8(__m256i lo, __m256i hi, __m128i dither_y)
 {
     const __m256i shuf_y = _mm256_setr_epi8(
@@ -2088,7 +2088,7 @@ avx2_extract_y8(__m256i lo, __m256i hi, __m128i dither_y)
     return _mm_packus_epi16(y8, y8);
 }
 
-static SILO_TARGET_AVX2 void
+static PRAIRIE_TARGET_AVX2 void
 process_row_pair_avx2(const RowParams *restrict p,
                       const uint8_t *restrict src_y0, const uint8_t *restrict src_y1,
                       const uint8_t *restrict src_u_prev, const uint8_t *restrict src_u_cur, const uint8_t *restrict src_u_next,
@@ -2282,17 +2282,17 @@ process_row_pair_avx2(const RowParams *restrict p,
                                      cw_simd, cw, prev_u, prev_v);
     }
 }
-#endif /* SILO_HAVE_X86_SIMD */
+#endif /* PRAIRIE_HAVE_X86_SIMD */
 
 /* ==========================================================================
  * ARM64 NEON 2x2-Quad Tetrahedral Kernel (Apple M4 Max / ARM64)
  * ========================================================================== */
-#if defined(SILO_HAVE_NEON_SIMD)
+#if defined(PRAIRIE_HAVE_NEON_SIMD)
 
 static inline int32x4_t neon_map_axis_4(uint16x4_t s4, int32x4_t sc, int32x4_t of, int32x4_t mx)
 {
     int32x4_t s32 = vreinterpretq_s32_u32(vmovl_u16(s4));
-    int32x4_t pos = vshrq_n_s32(vmlaq_s32(of, s32, sc), SILO_AXIS_SHIFT);
+    int32x4_t pos = vshrq_n_s32(vmlaq_s32(of, s32, sc), PRAIRIE_AXIS_SHIFT);
     pos = vmaxq_s32(pos, vdupq_n_s32(0));
     return vminq_s32(pos, mx);
 }
@@ -2551,34 +2551,34 @@ static void process_row_pair_neon(const RowParams *restrict p,
                                      cw_simd, cw, prev_u, prev_v);
     }
 }
-#endif /* SILO_HAVE_NEON_SIMD */
+#endif /* PRAIRIE_HAVE_NEON_SIMD */
 
 /* ---- Dispatch helper for a single 2-row strip ---- */
 
-static inline void dispatch_row_pair(enum SiloSimdBackend simd, const RowParams *p,
+static inline void dispatch_row_pair(enum PrairieSimdBackend simd, const RowParams *p,
                                      const uint8_t *src_y0, const uint8_t *src_y1,
                                      const uint8_t *src_u_prev, const uint8_t *src_u_cur, const uint8_t *src_u_next,
                                      const uint8_t *src_v_prev, const uint8_t *src_v_cur, const uint8_t *src_v_next,
                                      uint8_t *dst_y0, uint8_t *dst_y1,
                                      uint8_t *dst_u, uint8_t *dst_v)
 {
-#if defined(SILO_HAVE_X86_SIMD)
-    if (simd == SILO_SIMD_AVX512) {
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+    if (simd == PRAIRIE_SIMD_AVX512) {
         process_row_pair_avx512(p, src_y0, src_y1,
                                 src_u_prev, src_u_cur, src_u_next,
                                 src_v_prev, src_v_cur, src_v_next,
                                 dst_y0, dst_y1, dst_u, dst_v);
         return;
     }
-    if (simd == SILO_SIMD_AVX2) {
+    if (simd == PRAIRIE_SIMD_AVX2) {
         process_row_pair_avx2(p, src_y0, src_y1,
                               src_u_prev, src_u_cur, src_u_next,
                               src_v_prev, src_v_cur, src_v_next,
                               dst_y0, dst_y1, dst_u, dst_v);
         return;
     }
-#elif defined(SILO_HAVE_NEON_SIMD)
-    if (simd == SILO_SIMD_NEON) {
+#elif defined(PRAIRIE_HAVE_NEON_SIMD)
+    if (simd == PRAIRIE_SIMD_NEON) {
         process_row_pair_neon(p, src_y0, src_y1,
                               src_u_prev, src_u_cur, src_u_next,
                               src_v_prev, src_v_cur, src_v_next,
@@ -2598,7 +2598,7 @@ static inline void dispatch_row_pair(enum SiloSimdBackend simd, const RowParams 
  * (plus Dolby Vision Profile 5 RPU-first linear-light Mitchell scaling)
  * ========================================================================== */
 
-typedef struct SiloMitchell1D {
+typedef struct PrairieMitchell1D {
     int in_len;
     int out_len;
     int max_taps;     /* padded to multiple of 8 for SIMD */
@@ -2633,11 +2633,11 @@ typedef struct SiloMitchell1D {
     int ps_rsel[2][16];   /* per output phase and tap: phase row */
     int ps_roff[2][16];   /* per output phase and tap: offset into that row */
     int16_t ps_w[2][16];
-} SiloMitchell1D;
+} PrairieMitchell1D;
 
-static void mitchell_1d_free(SiloMitchell1D **pp)
+static void mitchell_1d_free(PrairieMitchell1D **pp)
 {
-    SiloMitchell1D *p = *pp;
+    PrairieMitchell1D *p = *pp;
     if (!p)
         return;
     av_freep(&p->start);
@@ -2654,9 +2654,9 @@ static void mitchell_1d_free(SiloMitchell1D **pp)
 
 /* triangle != 0 builds the anti-aliased bilinear (triangle, radius 1) filter of quality=balanced. */
 /* qsum is the integer the Q14 weights of each output sum to (16384 = unity gain). */
-static SiloMitchell1D *mitchell_1d_create(int in_len, int out_len, float shift, int triangle, int qsum)
+static PrairieMitchell1D *mitchell_1d_create(int in_len, int out_len, float shift, int triangle, int qsum)
 {
-    SiloMitchell1D *p = av_mallocz(sizeof(*p));
+    PrairieMitchell1D *p = av_mallocz(sizeof(*p));
     if (!p)
         return NULL;
 
@@ -2715,7 +2715,7 @@ static SiloMitchell1D *mitchell_1d_create(int in_len, int out_len, float shift, 
         double wsum = 0.0;
         for (int k = 0; k < cnt; k++) {
             float wx = (c - (float)(x0 + k)) * inv_fs;
-            float w = triangle ? FFMAX(1.0f - fabsf(wx), 0.0f) : silo_mitchell_weight(wx);
+            float w = triangle ? FFMAX(1.0f - fabsf(wx), 0.0f) : prairie_mitchell_weight(wx);
             wf[k] = w;
             wsum += (double)w;
             idx[k] = av_clip(x0 + k, 0, in_len - 1);
@@ -2830,7 +2830,7 @@ static SiloMitchell1D *mitchell_1d_create(int in_len, int out_len, float shift, 
 
     /* Phase-split tables: valid when starts and weights repeat every q outputs with a source step of p. */
     {
-#if defined(SILO_HAVE_NEON_SIMD)
+#if defined(PRAIRIE_HAVE_NEON_SIMD)
         const int max_p = 4;
 #else
         const int max_p = 3;
@@ -2889,7 +2889,7 @@ static SiloMitchell1D *mitchell_1d_create(int in_len, int out_len, float shift, 
     return p;
 }
 
-static void free_mitchell_state(SiloTonemapContext *s)
+static void free_mitchell_state(PrairieTonemapContext *s)
 {
     mitchell_1d_free(&s->m_hy);
     mitchell_1d_free(&s->m_vy);
@@ -2936,7 +2936,7 @@ static int mitchell_qsum_h(int depth)
     return 4 * (((1 << depth) - 1) << (12 - depth));
 }
 
-static int ensure_mitchell_chroma_plans(SiloTonemapContext *s, enum AVChromaLocation loc)
+static int ensure_mitchell_chroma_plans(PrairieTonemapContext *s, enum AVChromaLocation loc)
 {
     if (loc == AVCHROMA_LOC_UNSPECIFIED)
         loc = AVCHROMA_LOC_LEFT;
@@ -2968,7 +2968,7 @@ static int ensure_mitchell_chroma_plans(SiloTonemapContext *s, enum AVChromaLoca
 }
 
 /* Full-height horizontally scaled planes for the horizontal-first passes (and Dolby Vision's R plane). */
-static int ensure_mitchell_hfirst_buffers(SiloTonemapContext *s, int need_chroma)
+static int ensure_mitchell_hfirst_buffers(PrairieTonemapContext *s, int need_chroma)
 {
     const int in_ch = (s->in_h + 1) >> 1;
     if (!s->m_horiz_y)
@@ -2982,7 +2982,7 @@ static int ensure_mitchell_hfirst_buffers(SiloTonemapContext *s, int need_chroma
     return 0;
 }
 
-static int ensure_cpu_dovi_buffers(SiloTonemapContext *s)
+static int ensure_cpu_dovi_buffers(PrairieTonemapContext *s)
 {
     if (ensure_mitchell_hfirst_buffers(s, 0) < 0)
         return AVERROR(ENOMEM);
@@ -3000,7 +3000,7 @@ static int ensure_cpu_dovi_buffers(SiloTonemapContext *s)
 }
 
 /* Cached 65^3 DV P5 reshaper -> PQ-encoded BT.2020 R'G'B' LUT (independent of L1!) */
-static uint64_t compute_dovi_pq_lut_hash(const SiloColorResolved *r)
+static uint64_t compute_dovi_pq_lut_hash(const PrairieColorResolved *r)
 {
     uint64_t h = 14695981039346656037ULL;
     h ^= cpu_fnv1a_bytes(r->dovi.comp, sizeof(r->dovi.comp));
@@ -3018,7 +3018,7 @@ static uint64_t compute_dovi_pq_lut_hash(const SiloColorResolved *r)
 }
 
 typedef struct DoviPqLutTask {
-    const SiloColorResolved *resolved;
+    const PrairieColorResolved *resolved;
     uint16_t *lut64;
     int n;
 } DoviPqLutTask;
@@ -3026,7 +3026,7 @@ typedef struct DoviPqLutTask {
 static int build_dovi_pq_lut_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_jobs)
 {
     const DoviPqLutTask *t = (const DoviPqLutTask *)arg;
-    const SiloColorResolved *r = t->resolved;
+    const PrairieColorResolved *r = t->resolved;
     const int n = t->n;
     const int y0 = (n * jobnr) / nb_jobs;
     const int y1 = (n * (jobnr + 1)) / nb_jobs;
@@ -3044,7 +3044,7 @@ static int build_dovi_pq_lut_slice(AVFilterContext *ctx, void *arg, int jobnr, i
         float sig0 = yv;
         int c0_is_poly = 0;
         {
-            const SiloDoviComp *c0 = &r->dovi.comp[0];
+            const PrairieDoviComp *c0 = &r->dovi.comp[0];
             if (c0->num_pivots < 2) {
                 sig0 = yv;
                 c0_is_poly = 1;
@@ -3072,7 +3072,7 @@ static int build_dovi_pq_lut_slice(AVFilterContext *ctx, void *arg, int jobnr, i
                         sig[0] = sig0;
                         continue;
                     }
-                    const SiloDoviComp *comp = &r->dovi.comp[c];
+                    const PrairieDoviComp *comp = &r->dovi.comp[c];
                     if (comp->num_pivots < 2) {
                         sig[c] = in_s[c];
                         continue;
@@ -3128,17 +3128,17 @@ static int build_dovi_pq_lut_slice(AVFilterContext *ctx, void *arg, int jobnr, i
     return 0;
 }
 
-static int get_or_build_dovi_pq_lut(AVFilterContext *ctx, const SiloColorResolved *r,
-                                    const SiloDoviPqLutEntry **out_entry)
+static int get_or_build_dovi_pq_lut(AVFilterContext *ctx, const PrairieColorResolved *r,
+                                    const PrairieDoviPqLutEntry **out_entry)
 {
-    SiloTonemapContext *s = ctx->priv;
+    PrairieTonemapContext *s = ctx->priv;
     const int n = 65;
     uint64_t hash = compute_dovi_pq_lut_hash(r);
 
     int victim = 0;
     uint64_t oldest = UINT64_MAX;
-    for (int i = 0; i < SILO_DOVI_LUT_SLOTS; i++) {
-        SiloDoviPqLutEntry *e = &s->dovi_pq_cache[i];
+    for (int i = 0; i < PRAIRIE_DOVI_LUT_SLOTS; i++) {
+        PrairieDoviPqLutEntry *e = &s->dovi_pq_cache[i];
         if (e->valid && e->n == n && e->hash == hash && e->lut64) {
             e->last_used = ++s->dovi_pq_lru;
             *out_entry = e;
@@ -3153,7 +3153,7 @@ static int get_or_build_dovi_pq_lut(AVFilterContext *ctx, const SiloColorResolve
         }
     }
 
-    SiloDoviPqLutEntry *slot = &s->dovi_pq_cache[victim];
+    PrairieDoviPqLutEntry *slot = &s->dovi_pq_cache[victim];
     if (!slot->lut64 || slot->n != n) {
         av_freep(&slot->lut64);
         slot->lut64 = av_malloc((size_t)n * (size_t)n * (size_t)n * 4 * sizeof(uint16_t));
@@ -3180,7 +3180,7 @@ static int get_or_build_dovi_pq_lut(AVFilterContext *ctx, const SiloColorResolve
 
 /* ---- SIMD Horizontal Mitchell (int16_t source -> Q12 signed int16_t) ---- */
 
-static inline void mitchell_h_edge_scalar(const SiloMitchell1D *restrict p,
+static inline void mitchell_h_edge_scalar(const PrairieMitchell1D *restrict p,
                                           const int16_t *restrict src,
                                           int16_t *restrict dst,
                                           int o_start, int o_end,
@@ -3198,8 +3198,8 @@ static inline void mitchell_h_edge_scalar(const SiloMitchell1D *restrict p,
     }
 }
 
-#if defined(SILO_HAVE_X86_SIMD)
-static SILO_TARGET_AVX2 void mitchell_h_row_avx2(const SiloMitchell1D *restrict p,
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+static PRAIRIE_TARGET_AVX2 void mitchell_h_row_avx2(const PrairieMitchell1D *restrict p,
                                                  const int16_t *restrict src,
                                                  int16_t *restrict dst,
                                                  int h_shift, int h_round)
@@ -3280,8 +3280,8 @@ static SILO_TARGET_AVX2 void mitchell_h_row_avx2(const SiloMitchell1D *restrict 
 }
 #endif
 
-#if defined(SILO_HAVE_NEON_SIMD)
-static void mitchell_h_row_neon(const SiloMitchell1D *restrict p,
+#if defined(PRAIRIE_HAVE_NEON_SIMD)
+static void mitchell_h_row_neon(const PrairieMitchell1D *restrict p,
                                 const int16_t *restrict src,
                                 int16_t *restrict dst,
                                 int h_shift, int h_round)
@@ -3339,19 +3339,19 @@ static void mitchell_h_row_neon(const SiloMitchell1D *restrict p,
 }
 #endif
 
-static inline void mitchell_h_row_dispatch(enum SiloSimdBackend simd,
-                                           const SiloMitchell1D *restrict p,
+static inline void mitchell_h_row_dispatch(enum PrairieSimdBackend simd,
+                                           const PrairieMitchell1D *restrict p,
                                            const int16_t *restrict src,
                                            int16_t *restrict dst,
                                            int h_shift, int h_round)
 {
-#if defined(SILO_HAVE_X86_SIMD)
-    if (simd == SILO_SIMD_AVX512 || simd == SILO_SIMD_AVX2) {
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+    if (simd == PRAIRIE_SIMD_AVX512 || simd == PRAIRIE_SIMD_AVX2) {
         mitchell_h_row_avx2(p, src, dst, h_shift, h_round);
         return;
     }
-#elif defined(SILO_HAVE_NEON_SIMD)
-    if (simd == SILO_SIMD_NEON) {
+#elif defined(PRAIRIE_HAVE_NEON_SIMD)
+    if (simd == PRAIRIE_SIMD_NEON) {
         mitchell_h_row_neon(p, src, dst, h_shift, h_round);
         return;
     }
@@ -3361,7 +3361,7 @@ static inline void mitchell_h_row_dispatch(enum SiloSimdBackend simd,
 
 /* ---- SIMD Vertical Mitchell (Q12 signed int16_t rows -> clamped uint16_t Q12 row) ---- */
 
-static inline void mitchell_v_row_scalar(const SiloMitchell1D *restrict p,
+static inline void mitchell_v_row_scalar(const PrairieMitchell1D *restrict p,
                                          const int16_t *restrict src,
                                          int width, int oy, int max_q12,
                                          uint16_t *restrict dst,
@@ -3381,8 +3381,8 @@ static inline void mitchell_v_row_scalar(const SiloMitchell1D *restrict p,
     }
 }
 
-#if defined(SILO_HAVE_X86_SIMD)
-static SILO_TARGET_AVX512 void mitchell_v_row_avx512(const SiloMitchell1D *restrict p,
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+static PRAIRIE_TARGET_AVX512 void mitchell_v_row_avx512(const PrairieMitchell1D *restrict p,
                                                      const int16_t *restrict src,
                                                      int width, int oy, int max_q12,
                                                      uint16_t *restrict dst)
@@ -3412,7 +3412,7 @@ static SILO_TARGET_AVX512 void mitchell_v_row_avx512(const SiloMitchell1D *restr
         mitchell_v_row_scalar(p, src, width, oy, max_q12, dst, ox);
 }
 
-static SILO_TARGET_AVX2 void mitchell_v_row_avx2(const SiloMitchell1D *restrict p,
+static PRAIRIE_TARGET_AVX2 void mitchell_v_row_avx2(const PrairieMitchell1D *restrict p,
                                                  const int16_t *restrict src,
                                                  int width, int oy, int max_q12,
                                                  uint16_t *restrict dst)
@@ -3445,8 +3445,8 @@ static SILO_TARGET_AVX2 void mitchell_v_row_avx2(const SiloMitchell1D *restrict 
 }
 #endif
 
-#if defined(SILO_HAVE_NEON_SIMD)
-static void mitchell_v_row_neon(const SiloMitchell1D *restrict p,
+#if defined(PRAIRIE_HAVE_NEON_SIMD)
+static void mitchell_v_row_neon(const PrairieMitchell1D *restrict p,
                                 const int16_t *restrict src,
                                 int width, int oy, int max_q12,
                                 uint16_t *restrict dst)
@@ -3479,23 +3479,23 @@ static void mitchell_v_row_neon(const SiloMitchell1D *restrict p,
 }
 #endif
 
-static inline void mitchell_v_row_dispatch(enum SiloSimdBackend simd,
-                                           const SiloMitchell1D *restrict p,
+static inline void mitchell_v_row_dispatch(enum PrairieSimdBackend simd,
+                                           const PrairieMitchell1D *restrict p,
                                            const int16_t *restrict src,
                                            int width, int oy, int max_q12,
                                            uint16_t *restrict dst)
 {
-#if defined(SILO_HAVE_X86_SIMD)
-    if (simd == SILO_SIMD_AVX512) {
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+    if (simd == PRAIRIE_SIMD_AVX512) {
         mitchell_v_row_avx512(p, src, width, oy, max_q12, dst);
         return;
     }
-    if (simd == SILO_SIMD_AVX2) {
+    if (simd == PRAIRIE_SIMD_AVX2) {
         mitchell_v_row_avx2(p, src, width, oy, max_q12, dst);
         return;
     }
-#elif defined(SILO_HAVE_NEON_SIMD)
-    if (simd == SILO_SIMD_NEON) {
+#elif defined(PRAIRIE_HAVE_NEON_SIMD)
+    if (simd == PRAIRIE_SIMD_NEON) {
         mitchell_v_row_neon(p, src, width, oy, max_q12, dst);
         return;
     }
@@ -3507,9 +3507,9 @@ static inline void mitchell_v_row_dispatch(enum SiloSimdBackend simd,
  * dst[x] = clamp(sat16((round + sum_k rows[k][x] * w[k]) >> shift), lo, hi)
  * n is even; padded taps carry weight 0 and a valid row pointer. */
 
-#define SILO_MITCHELL_MAX_VTAPS 64
-#ifndef SILO_VFIRST_BAND
-#define SILO_VFIRST_BAND 8   /* output rows per band in the vertical-first path */
+#define PRAIRIE_MITCHELL_MAX_VTAPS 64
+#ifndef PRAIRIE_VFIRST_BAND
+#define PRAIRIE_VFIRST_BAND 8   /* output rows per band in the vertical-first path */
 #endif
 
 /* Truncate a positive Q14 value to the precision a half float has at that magnitude:
@@ -3535,8 +3535,8 @@ static inline void mitchell_vrows_scalar(const int16_t *const *restrict rows, co
     }
 }
 
-#if defined(SILO_HAVE_X86_SIMD)
-static SILO_TARGET_AVX512 SILO_ALWAYS_INLINE __m512i mitchell_trunc_half_avx512(__m512i r)
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+static PRAIRIE_TARGET_AVX512 PRAIRIE_ALWAYS_INLINE __m512i mitchell_trunc_half_avx512(__m512i r)
 {
     __m512i low = _mm512_maskz_set1_epi16(_mm512_cmpgt_epi16_mask(r, _mm512_set1_epi16(2047)), 1);
     low = _mm512_mask_set1_epi16(low, _mm512_cmpgt_epi16_mask(r, _mm512_set1_epi16(4095)), 3);
@@ -3545,10 +3545,10 @@ static SILO_TARGET_AVX512 SILO_ALWAYS_INLINE __m512i mitchell_trunc_half_avx512(
     return _mm512_andnot_si512(low, r);
 }
 
-static SILO_TARGET_AVX512 void mitchell_vrows_avx512(const int16_t *const *restrict rows, const int16_t *restrict w, int n,
+static PRAIRIE_TARGET_AVX512 void mitchell_vrows_avx512(const int16_t *const *restrict rows, const int16_t *restrict w, int n,
                                                      int width, int shift, int lo, int hi, int16_t *restrict dst, int trunc)
 {
-    __m512i wp[SILO_MITCHELL_MAX_VTAPS / 2];
+    __m512i wp[PRAIRIE_MITCHELL_MAX_VTAPS / 2];
     const int np = n >> 1;
     for (int k = 0; k < np; k++)
         wp[k] = _mm512_set1_epi32((int32_t)((uint32_t)(uint16_t)w[2 * k] | ((uint32_t)(uint16_t)w[2 * k + 1] << 16)));
@@ -3589,10 +3589,10 @@ static SILO_TARGET_AVX512 void mitchell_vrows_avx512(const int16_t *const *restr
     }
 }
 
-static SILO_TARGET_AVX2 void mitchell_vrows_avx2(const int16_t *const *restrict rows, const int16_t *restrict w, int n,
+static PRAIRIE_TARGET_AVX2 void mitchell_vrows_avx2(const int16_t *const *restrict rows, const int16_t *restrict w, int n,
                                                  int width, int shift, int lo, int hi, int16_t *restrict dst, int trunc)
 {
-    __m256i wp[SILO_MITCHELL_MAX_VTAPS / 2];
+    __m256i wp[PRAIRIE_MITCHELL_MAX_VTAPS / 2];
     const int np = n >> 1;
     for (int k = 0; k < np; k++)
         wp[k] = _mm256_set1_epi32((int32_t)((uint32_t)(uint16_t)w[2 * k] | ((uint32_t)(uint16_t)w[2 * k + 1] << 16)));
@@ -3626,7 +3626,7 @@ static SILO_TARGET_AVX2 void mitchell_vrows_avx2(const int16_t *const *restrict 
 }
 #endif
 
-#if defined(SILO_HAVE_NEON_SIMD)
+#if defined(PRAIRIE_HAVE_NEON_SIMD)
 static inline int16x8_t mitchell_trunc_half_neon(int16x8_t r)
 {
     int16x8_t low = vandq_s16(vreinterpretq_s16_u16(vcgtq_s16(r, vdupq_n_s16(2047))), vdupq_n_s16(1));
@@ -3647,7 +3647,7 @@ static void mitchell_vrows_neon(const int16_t *const *restrict rows, const int16
     const int32x4_t v_nsh = vdupq_n_s32(-shift);
     const int16x8_t v_lo  = vdupq_n_s16((int16_t)lo);
     const int16x8_t v_hi  = vdupq_n_s16((int16_t)hi);
-    int16x4_t wv[SILO_MITCHELL_MAX_VTAPS];
+    int16x4_t wv[PRAIRIE_MITCHELL_MAX_VTAPS];
     int sym = 1;
     for (int k = 0; k < n; k++) {
         wv[k] = vdup_n_s16(w[k]);
@@ -3732,28 +3732,28 @@ static void mitchell_vrows_neon(const int16_t *const *restrict rows, const int16
 #endif
 
 /* Vertical Mitchell for output row oy over a plane of int16 samples (source frame or intermediate). */
-static inline void mitchell_vplane_row(enum SiloSimdBackend simd, const SiloMitchell1D *restrict p,
+static inline void mitchell_vplane_row(enum PrairieSimdBackend simd, const PrairieMitchell1D *restrict p,
                                        const uint8_t *restrict plane, ptrdiff_t linesize,
                                        int width, int oy, int shift, int lo, int hi, int16_t *restrict dst, int trunc)
 {
-    const int16_t *rows[SILO_MITCHELL_MAX_VTAPS];
+    const int16_t *rows[PRAIRIE_MITCHELL_MAX_VTAPS];
     const int mt = p->max_taps;
     const int n  = (p->count[oy] + 1) & ~1;
     const int16_t *w = p->w_q14 + (size_t)oy * (size_t)mt;
     const int *idx   = p->indices + (size_t)oy * (size_t)mt;
     for (int k = 0; k < n; k++)
         rows[k] = (const int16_t *)(plane + (ptrdiff_t)idx[k] * linesize);
-#if defined(SILO_HAVE_X86_SIMD)
-    if (simd == SILO_SIMD_AVX512) {
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+    if (simd == PRAIRIE_SIMD_AVX512) {
         mitchell_vrows_avx512(rows, w, n, width, shift, lo, hi, dst, trunc);
         return;
     }
-    if (simd == SILO_SIMD_AVX2) {
+    if (simd == PRAIRIE_SIMD_AVX2) {
         mitchell_vrows_avx2(rows, w, n, width, shift, lo, hi, dst, trunc);
         return;
     }
-#elif defined(SILO_HAVE_NEON_SIMD)
-    if (simd == SILO_SIMD_NEON) {
+#elif defined(PRAIRIE_HAVE_NEON_SIMD)
+    if (simd == PRAIRIE_SIMD_NEON) {
         mitchell_vrows_neon(rows, w, n, width, shift, lo, hi, dst, trunc, 1);
         return;
     }
@@ -3762,8 +3762,8 @@ static inline void mitchell_vplane_row(enum SiloSimdBackend simd, const SiloMitc
 }
 
 /* Clamp a signed Q12 row to [0, max_q12] in place (the tone-map LUT stage expects unsigned Q12). */
-#if defined(SILO_HAVE_X86_SIMD)
-static SILO_TARGET_AVX2 void clamp_q12_row_avx2(int16_t *restrict row, int n, int max_q12)
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+static PRAIRIE_TARGET_AVX2 void clamp_q12_row_avx2(int16_t *restrict row, int n, int max_q12)
 {
     const __m256i v_zero = _mm256_setzero_si256();
     const __m256i v_max  = _mm256_set1_epi16((int16_t)max_q12);
@@ -3777,15 +3777,15 @@ static SILO_TARGET_AVX2 void clamp_q12_row_avx2(int16_t *restrict row, int n, in
 }
 #endif
 
-static inline void clamp_q12_row(enum SiloSimdBackend simd, int16_t *restrict row, int n, int max_q12)
+static inline void clamp_q12_row(enum PrairieSimdBackend simd, int16_t *restrict row, int n, int max_q12)
 {
-#if defined(SILO_HAVE_X86_SIMD)
-    if (simd == SILO_SIMD_AVX512 || simd == SILO_SIMD_AVX2) {
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+    if (simd == PRAIRIE_SIMD_AVX512 || simd == PRAIRIE_SIMD_AVX2) {
         clamp_q12_row_avx2(row, n, max_q12);
         return;
     }
-#elif defined(SILO_HAVE_NEON_SIMD)
-    if (simd == SILO_SIMD_NEON) {
+#elif defined(PRAIRIE_HAVE_NEON_SIMD)
+    if (simd == PRAIRIE_SIMD_NEON) {
         const int16x8_t v_zero = vdupq_n_s16(0);
         const int16x8_t v_max  = vdupq_n_s16((int16_t)max_q12);
         int x = 0;
@@ -3802,7 +3802,7 @@ static inline void clamp_q12_row(enum SiloSimdBackend simd, int16_t *restrict ro
 
 /* ---- Horizontal Mitchell with output clamp; AVX-512 uses the 16-output permute kernel ---- */
 
-static inline void mitchell_h_range_clamped_scalar(const SiloMitchell1D *restrict p,
+static inline void mitchell_h_range_clamped_scalar(const PrairieMitchell1D *restrict p,
                                                    const int16_t *restrict src, int16_t *restrict dst,
                                                    int o_start, int o_end,
                                                    int shift, int round, int lo, int hi)
@@ -3819,8 +3819,8 @@ static inline void mitchell_h_range_clamped_scalar(const SiloMitchell1D *restric
     }
 }
 
-#if defined(SILO_HAVE_X86_SIMD)
-static SILO_TARGET_AVX512 void mitchell_h_blocks_avx512(const SiloMitchell1D *restrict p,
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+static PRAIRIE_TARGET_AVX512 void mitchell_h_blocks_avx512(const PrairieMitchell1D *restrict p,
                                                         const int16_t *restrict src, int16_t *restrict dst,
                                                         int shift, int round, int lo, int hi)
 {
@@ -3881,21 +3881,21 @@ static SILO_TARGET_AVX512 void mitchell_h_blocks_avx512(const SiloMitchell1D *re
  * into p phase rows. Each output phase is then a fixed-weight sum of shifted phase rows, i.e. the
  * same shape as the vertical filter, so it runs through the pairwise multiply-add row kernel. */
 
-static inline void mitchell_vrows_dispatch(enum SiloSimdBackend simd,
+static inline void mitchell_vrows_dispatch(enum PrairieSimdBackend simd,
                                            const int16_t *const *restrict rows, const int16_t *restrict w, int n,
                                            int width, int shift, int lo, int hi, int16_t *restrict dst)
 {
-#if defined(SILO_HAVE_X86_SIMD)
-    if (simd == SILO_SIMD_AVX512) {
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+    if (simd == PRAIRIE_SIMD_AVX512) {
         mitchell_vrows_avx512(rows, w, n, width, shift, lo, hi, dst, 0);
         return;
     }
-    if (simd == SILO_SIMD_AVX2) {
+    if (simd == PRAIRIE_SIMD_AVX2) {
         mitchell_vrows_avx2(rows, w, n, width, shift, lo, hi, dst, 0);
         return;
     }
-#elif defined(SILO_HAVE_NEON_SIMD)
-    if (simd == SILO_SIMD_NEON) {
+#elif defined(PRAIRIE_HAVE_NEON_SIMD)
+    if (simd == PRAIRIE_SIMD_NEON) {
         mitchell_vrows_neon(rows, w, n, width, shift, lo, hi, dst, 0, 0);
         return;
     }
@@ -3903,7 +3903,7 @@ static inline void mitchell_vrows_dispatch(enum SiloSimdBackend simd,
     mitchell_vrows_scalar(rows, w, n, 0, width, shift, lo, hi, dst, 0);
 }
 
-#if defined(SILO_HAVE_X86_SIMD)
+#if defined(PRAIRIE_HAVE_X86_SIMD)
 /* pshufb masks: k_deint3[r][v] selects, from source vector v (8 words), the words that land in phase row r */
 static const uint8_t k_deint3[3][3][16] = {
     {
@@ -3922,7 +3922,7 @@ static const uint8_t k_deint3[3][3][16] = {
         { 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02, 0x03, 0x08, 0x09, 0x0e, 0x0f },
     },
 };
-static SILO_TARGET_AVX2 int deinterleave_avx2(const int16_t *restrict src, int avail, int p, int n,
+static PRAIRIE_TARGET_AVX2 int deinterleave_avx2(const int16_t *restrict src, int avail, int p, int n,
                                               int16_t *const *restrict rows)
 {
     int i = 0;
@@ -3963,7 +3963,7 @@ static SILO_TARGET_AVX2 int deinterleave_avx2(const int16_t *restrict src, int a
 }
 #endif
 
-#if defined(SILO_HAVE_NEON_SIMD)
+#if defined(PRAIRIE_HAVE_NEON_SIMD)
 static int deinterleave_neon(const int16_t *restrict src, int avail, int p, int n,
                              int16_t *const *restrict rows)
 {
@@ -3995,15 +3995,15 @@ static int deinterleave_neon(const int16_t *restrict src, int avail, int p, int 
 #endif
 
 /* rows[r][i] = src[p * i + r] for i < n; samples past `avail` read as 0 (only zero-weight taps reach them). */
-static inline void deinterleave_rows(enum SiloSimdBackend simd, const int16_t *restrict src, int avail,
+static inline void deinterleave_rows(enum PrairieSimdBackend simd, const int16_t *restrict src, int avail,
                                      int p, int n, int16_t *const *restrict rows)
 {
     int i = 0;
-#if defined(SILO_HAVE_X86_SIMD)
-    if (simd == SILO_SIMD_AVX512 || simd == SILO_SIMD_AVX2)
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+    if (simd == PRAIRIE_SIMD_AVX512 || simd == PRAIRIE_SIMD_AVX2)
         i = deinterleave_avx2(src, avail, p, n, rows);
-#elif defined(SILO_HAVE_NEON_SIMD)
-    if (simd == SILO_SIMD_NEON)
+#elif defined(PRAIRIE_HAVE_NEON_SIMD)
+    if (simd == PRAIRIE_SIMD_NEON)
         i = deinterleave_neon(src, avail, p, n, rows);
 #endif
     for (; i < n; i++)
@@ -4013,8 +4013,8 @@ static inline void deinterleave_rows(enum SiloSimdBackend simd, const int16_t *r
         }
 }
 
-#if defined(SILO_HAVE_X86_SIMD)
-static SILO_TARGET_AVX2 int interleave2_avx2(const int16_t *restrict a, const int16_t *restrict b, int nb, int16_t *restrict dst)
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+static PRAIRIE_TARGET_AVX2 int interleave2_avx2(const int16_t *restrict a, const int16_t *restrict b, int nb, int16_t *restrict dst)
 {
     int i = 0;
     for (; i + 16 <= nb; i += 16) {
@@ -4029,16 +4029,16 @@ static SILO_TARGET_AVX2 int interleave2_avx2(const int16_t *restrict a, const in
 }
 #endif
 
-static inline void interleave2_rows(enum SiloSimdBackend simd, const int16_t *restrict a, const int16_t *restrict b,
+static inline void interleave2_rows(enum PrairieSimdBackend simd, const int16_t *restrict a, const int16_t *restrict b,
                                     int na, int nb, int16_t *restrict dst)
 {
     int i = 0;
-#if defined(SILO_HAVE_X86_SIMD)
-    if (simd == SILO_SIMD_AVX512 || simd == SILO_SIMD_AVX2)
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+    if (simd == PRAIRIE_SIMD_AVX512 || simd == PRAIRIE_SIMD_AVX2)
         i = interleave2_avx2(a, b, nb, dst);
 #endif
-#if defined(SILO_HAVE_NEON_SIMD)
-    if (simd == SILO_SIMD_NEON) {
+#if defined(PRAIRIE_HAVE_NEON_SIMD)
+    if (simd == PRAIRIE_SIMD_NEON) {
         for (; i + 8 <= nb; i += 8) {
             int16x8x2_t v;
             v.val[0] = vld1q_s16(a + i);
@@ -4058,7 +4058,7 @@ static inline void interleave2_rows(enum SiloSimdBackend simd, const int16_t *re
 }
 
 /* scratch must hold ps_p * ps_stride + 2 * ps_stride int16 samples. */
-static inline void mitchell_h_row_phase(enum SiloSimdBackend simd, const SiloMitchell1D *restrict p,
+static inline void mitchell_h_row_phase(enum PrairieSimdBackend simd, const PrairieMitchell1D *restrict p,
                                         const int16_t *restrict src, int16_t *restrict dst,
                                         int shift, int round, int lo, int hi, int16_t *restrict scratch)
 {
@@ -4094,21 +4094,21 @@ static inline void mitchell_h_row_phase(enum SiloSimdBackend simd, const SiloMit
 }
 
 /* max_q12 < 0 leaves the result as signed 16-bit (saturated); otherwise it is clamped to [0, max_q12]. */
-static inline void mitchell_h_row_clamped(enum SiloSimdBackend simd, const SiloMitchell1D *restrict p,
+static inline void mitchell_h_row_clamped(enum PrairieSimdBackend simd, const PrairieMitchell1D *restrict p,
                                           const int16_t *restrict src, int16_t *restrict dst,
                                           int shift, int round, int max_q12, int16_t *restrict scratch)
 {
     const int lo = (max_q12 < 0) ? -32768 : 0;
     const int hi = (max_q12 < 0) ?  32767 : max_q12;
-#if defined(SILO_HAVE_X86_SIMD)
-    if (simd == SILO_SIMD_AVX512 && p->blk_n > 0) {
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+    if (simd == PRAIRIE_SIMD_AVX512 && p->blk_n > 0) {
         mitchell_h_range_clamped_scalar(p, src, dst, 0, p->blk_o[0], shift, round, lo, hi);
         mitchell_h_blocks_avx512(p, src, dst, shift, round, lo, hi);
         mitchell_h_range_clamped_scalar(p, src, dst, p->blk_end, p->out_len, shift, round, lo, hi);
         return;
     }
 #endif
-    if (p->ps_p && scratch && simd != SILO_SIMD_SCALAR && round == (1 << (shift - 1))) {
+    if (p->ps_p && scratch && simd != PRAIRIE_SIMD_SCALAR && round == (1 << (shift - 1))) {
         mitchell_h_row_phase(simd, p, src, dst, shift, round, lo, hi, scratch);
         return;
     }
@@ -4140,8 +4140,8 @@ static inline void eval_444_row_scalar(const RowParams *restrict p,
     }
 }
 
-#if defined(SILO_HAVE_X86_SIMD)
-static SILO_TARGET_AVX512 void eval_444_row_avx512(const RowParams *restrict p,
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+static PRAIRIE_TARGET_AVX512 void eval_444_row_avx512(const RowParams *restrict p,
                                                    const uint16_t *restrict ry,
                                                    const uint16_t *restrict ru,
                                                    const uint16_t *restrict rv,
@@ -4273,7 +4273,7 @@ static SILO_TARGET_AVX512 void eval_444_row_avx512(const RowParams *restrict p,
         eval_444_row_scalar(p, ry, ru, rv, dst_y, tm_u, tm_v, ox, width, oy);
 }
 
-static SILO_TARGET_AVX2 void eval_444_row_avx2(const RowParams *restrict p,
+static PRAIRIE_TARGET_AVX2 void eval_444_row_avx2(const RowParams *restrict p,
                                                const uint16_t *restrict ry,
                                                const uint16_t *restrict ru,
                                                const uint16_t *restrict rv,
@@ -4319,9 +4319,9 @@ static SILO_TARGET_AVX2 void eval_444_row_avx2(const RowParams *restrict p,
 
     int ox = 0;
     for (; ox + 8 <= width; ox += 8) {
-        __m256i py = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(ry + ox))), y_sc), y_of), SILO_AXIS_SHIFT);
-        __m256i pu = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(ru + ox))), u_sc), u_of), SILO_AXIS_SHIFT);
-        __m256i pv = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(rv + ox))), v_sc), v_of), SILO_AXIS_SHIFT);
+        __m256i py = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(ry + ox))), y_sc), y_of), PRAIRIE_AXIS_SHIFT);
+        __m256i pu = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(ru + ox))), u_sc), u_of), PRAIRIE_AXIS_SHIFT);
+        __m256i pv = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(rv + ox))), v_sc), v_of), PRAIRIE_AXIS_SHIFT);
         py = _mm256_min_epi32(_mm256_max_epi32(py, zero), y_mx);
         pu = _mm256_min_epi32(_mm256_max_epi32(pu, zero), u_mx);
         pv = _mm256_min_epi32(_mm256_max_epi32(pv, zero), v_mx);
@@ -4423,7 +4423,7 @@ static SILO_TARGET_AVX2 void eval_444_row_avx2(const RowParams *restrict p,
 }
 #endif
 
-#if defined(SILO_HAVE_NEON_SIMD)
+#if defined(PRAIRIE_HAVE_NEON_SIMD)
 static void eval_444_row_neon(const RowParams *restrict p,
                               const uint16_t *restrict ry,
                               const uint16_t *restrict ru,
@@ -4474,7 +4474,7 @@ static void eval_444_row_neon(const RowParams *restrict p,
 }
 #endif
 
-static inline void eval_444_row_dispatch(enum SiloSimdBackend simd,
+static inline void eval_444_row_dispatch(enum PrairieSimdBackend simd,
                                          const RowParams *restrict p,
                                          const uint16_t *restrict ry,
                                          const uint16_t *restrict ru,
@@ -4484,18 +4484,18 @@ static inline void eval_444_row_dispatch(enum SiloSimdBackend simd,
                                          int16_t *restrict tm_v,
                                          int width, int oy)
 {
-#if defined(SILO_HAVE_X86_SIMD)
-    if (simd == SILO_SIMD_AVX512 &&
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+    if (simd == PRAIRIE_SIMD_AVX512 &&
         p->map[0].k_u16 < 65535 && p->map[1].k_u16 < 65535 && p->map[2].k_u16 < 65535) {
         eval_444_row_avx512(p, ry, ru, rv, dst_y, tm_u, tm_v, width, oy);
         return;
     }
-    if (simd == SILO_SIMD_AVX512 || simd == SILO_SIMD_AVX2) {
+    if (simd == PRAIRIE_SIMD_AVX512 || simd == PRAIRIE_SIMD_AVX2) {
         eval_444_row_avx2(p, ry, ru, rv, dst_y, tm_u, tm_v, width, oy);
         return;
     }
-#elif defined(SILO_HAVE_NEON_SIMD)
-    if (simd == SILO_SIMD_NEON) {
+#elif defined(PRAIRIE_HAVE_NEON_SIMD)
+    if (simd == PRAIRIE_SIMD_NEON) {
         eval_444_row_neon(p, ry, ru, rv, dst_y, tm_u, tm_v, width, oy);
         return;
     }
@@ -4523,8 +4523,8 @@ static inline void eval_444_q12_row_scalar(const RowParams *restrict p,
     }
 }
 
-#if defined(SILO_HAVE_X86_SIMD)
-static SILO_TARGET_AVX512 void eval_444_q12_row_avx512(const RowParams *restrict p,
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+static PRAIRIE_TARGET_AVX512 void eval_444_q12_row_avx512(const RowParams *restrict p,
                                                        const uint16_t *restrict ry,
                                                        const uint16_t *restrict ru,
                                                        const uint16_t *restrict rv,
@@ -4640,7 +4640,7 @@ static SILO_TARGET_AVX512 void eval_444_q12_row_avx512(const RowParams *restrict
         eval_444_q12_row_scalar(p, ry, ru, rv, dr, dg, db, ox, width);
 }
 
-static SILO_TARGET_AVX2 void eval_444_q12_row_avx2(const RowParams *restrict p,
+static PRAIRIE_TARGET_AVX2 void eval_444_q12_row_avx2(const RowParams *restrict p,
                                                    const uint16_t *restrict ry,
                                                    const uint16_t *restrict ru,
                                                    const uint16_t *restrict rv,
@@ -4681,9 +4681,9 @@ static SILO_TARGET_AVX2 void eval_444_q12_row_avx2(const RowParams *restrict p,
 
     int ox = 0;
     for (; ox + 8 <= width; ox += 8) {
-        __m256i py = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(ry + ox))), y_sc), y_of), SILO_AXIS_SHIFT);
-        __m256i pu = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(ru + ox))), u_sc), u_of), SILO_AXIS_SHIFT);
-        __m256i pv = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(rv + ox))), v_sc), v_of), SILO_AXIS_SHIFT);
+        __m256i py = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(ry + ox))), y_sc), y_of), PRAIRIE_AXIS_SHIFT);
+        __m256i pu = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(ru + ox))), u_sc), u_of), PRAIRIE_AXIS_SHIFT);
+        __m256i pv = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(rv + ox))), v_sc), v_of), PRAIRIE_AXIS_SHIFT);
         py = _mm256_min_epi32(_mm256_max_epi32(py, zero), y_mx);
         pu = _mm256_min_epi32(_mm256_max_epi32(pu, zero), u_mx);
         pv = _mm256_min_epi32(_mm256_max_epi32(pv, zero), v_mx);
@@ -4765,7 +4765,7 @@ static SILO_TARGET_AVX2 void eval_444_q12_row_avx2(const RowParams *restrict p,
 }
 #endif
 
-#if defined(SILO_HAVE_NEON_SIMD)
+#if defined(PRAIRIE_HAVE_NEON_SIMD)
 static void eval_444_q12_row_neon(const RowParams *restrict p,
                                   const uint16_t *restrict ry,
                                   const uint16_t *restrict ru,
@@ -4810,7 +4810,7 @@ static void eval_444_q12_row_neon(const RowParams *restrict p,
 }
 #endif
 
-static inline void eval_444_q12_row_dispatch(enum SiloSimdBackend simd,
+static inline void eval_444_q12_row_dispatch(enum PrairieSimdBackend simd,
                                              const RowParams *restrict p,
                                              const uint16_t *restrict ry,
                                              const uint16_t *restrict ru,
@@ -4820,18 +4820,18 @@ static inline void eval_444_q12_row_dispatch(enum SiloSimdBackend simd,
                                              int16_t *restrict db,
                                              int width)
 {
-#if defined(SILO_HAVE_X86_SIMD)
-    if (simd == SILO_SIMD_AVX512 &&
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+    if (simd == PRAIRIE_SIMD_AVX512 &&
         p->map[0].k_u16 < 65535 && p->map[1].k_u16 < 65535 && p->map[2].k_u16 < 65535) {
         eval_444_q12_row_avx512(p, ry, ru, rv, dr, dg, db, width);
         return;
     }
-    if (simd == SILO_SIMD_AVX512 || simd == SILO_SIMD_AVX2) {
+    if (simd == PRAIRIE_SIMD_AVX512 || simd == PRAIRIE_SIMD_AVX2) {
         eval_444_q12_row_avx2(p, ry, ru, rv, dr, dg, db, width);
         return;
     }
-#elif defined(SILO_HAVE_NEON_SIMD)
-    if (simd == SILO_SIMD_NEON) {
+#elif defined(PRAIRIE_HAVE_NEON_SIMD)
+    if (simd == PRAIRIE_SIMD_NEON) {
         eval_444_q12_row_neon(p, ry, ru, rv, dr, dg, db, width);
         return;
     }
@@ -4842,13 +4842,13 @@ static inline void eval_444_q12_row_dispatch(enum SiloSimdBackend simd,
 /* ---- Slice-threaded Mitchell-444 pipeline tasks ---- */
 
 typedef struct MitchellScaleTask {
-    SiloTonemapContext *s;
+    PrairieTonemapContext *s;
     const AVFrame *in;
     AVFrame *out;
-    const SiloLutCacheEntry *lut;
-    const SiloDoviPqLutEntry *dovi_pq_lut;
-    SiloAxisMap map[3];
-    SiloAxisMap tm_map[3];
+    const PrairieLutCacheEntry *lut;
+    const PrairieDoviPqLutEntry *dovi_pq_lut;
+    PrairieAxisMap map[3];
+    PrairieAxisMap tm_map[3];
     enum AVPixelFormat in_fmt;
     enum AVPixelFormat out_fmt;
     enum AVChromaLocation chroma_loc;
@@ -4898,7 +4898,7 @@ static inline void unpack_uv_row_i16(const uint8_t *src_u, const uint8_t *src_v,
 static int mitchell_pass1_h_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_jobs)
 {
     const MitchellScaleTask *t = (const MitchellScaleTask *)arg;
-    SiloTonemapContext *s = t->s;
+    PrairieTonemapContext *s = t->s;
     const AVFrame *in = t->in;
     const int in_w = s->in_w, in_h = s->in_h, out_w = s->out_w;
     const int in_cw = (in_w + 1) >> 1, in_ch = (in_h + 1) >> 1;
@@ -4950,9 +4950,9 @@ static inline void chroma_h_mitchell_edge(const int16_t *restrict src, int16_t *
     }
 }
 
-#if defined(SILO_HAVE_X86_SIMD)
+#if defined(PRAIRIE_HAVE_X86_SIMD)
 /* Each 32-bit lane holds the pair (src[2cx + off], src[2cx + off + 1]); four pairs cover taps -3..+3. */
-static SILO_TARGET_AVX512 int chroma_h_mitchell_avx512(const int16_t *restrict src, int16_t *restrict dst,
+static PRAIRIE_TARGET_AVX512 int chroma_h_mitchell_avx512(const int16_t *restrict src, int16_t *restrict dst,
                                                        int cx, int cx_end, int out_w)
 {
     const __m512i wa  = _mm512_set1_epi32((int32_t)((uint32_t)(uint16_t)(int16_t)-284 | (455u << 16)));
@@ -4972,7 +4972,7 @@ static SILO_TARGET_AVX512 int chroma_h_mitchell_avx512(const int16_t *restrict s
     return cx;
 }
 
-static SILO_TARGET_AVX2 int chroma_h_mitchell_avx2(const int16_t *restrict src, int16_t *restrict dst,
+static PRAIRIE_TARGET_AVX2 int chroma_h_mitchell_avx2(const int16_t *restrict src, int16_t *restrict dst,
                                                    int cx, int cx_end, int out_w)
 {
     const __m256i wa  = _mm256_set1_epi32((int32_t)((uint32_t)(uint16_t)(int16_t)-284 | (455u << 16)));
@@ -4994,7 +4994,7 @@ static SILO_TARGET_AVX2 int chroma_h_mitchell_avx2(const int16_t *restrict src, 
 }
 #endif
 
-#if defined(SILO_HAVE_NEON_SIMD)
+#if defined(PRAIRIE_HAVE_NEON_SIMD)
 static int chroma_h_mitchell_neon(const int16_t *restrict src, int16_t *restrict dst,
                                   int cx, int cx_end, int out_w)
 {
@@ -5019,7 +5019,7 @@ static int chroma_h_mitchell_neon(const int16_t *restrict src, int16_t *restrict
 }
 #endif
 
-static inline void chroma_h_mitchell_row(enum SiloSimdBackend simd,
+static inline void chroma_h_mitchell_row(enum PrairieSimdBackend simd,
                                          const int16_t *restrict src, int16_t *restrict dst,
                                          int out_w, int out_cw)
 {
@@ -5027,13 +5027,13 @@ static inline void chroma_h_mitchell_row(enum SiloSimdBackend simd,
     int cx = FFMIN(2, out_cw);
     chroma_h_mitchell_edge(src, dst, 0, cx, max_x);
     int cx_safe_end = out_cw - 2;
-#if defined(SILO_HAVE_X86_SIMD)
-    if (simd == SILO_SIMD_AVX512)
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+    if (simd == PRAIRIE_SIMD_AVX512)
         cx = chroma_h_mitchell_avx512(src, dst, cx, cx_safe_end, out_w);
-    else if (simd == SILO_SIMD_AVX2)
+    else if (simd == PRAIRIE_SIMD_AVX2)
         cx = chroma_h_mitchell_avx2(src, dst, cx, cx_safe_end, out_w);
-#elif defined(SILO_HAVE_NEON_SIMD)
-    if (simd == SILO_SIMD_NEON)
+#elif defined(PRAIRIE_HAVE_NEON_SIMD)
+    if (simd == PRAIRIE_SIMD_NEON)
         cx = chroma_h_mitchell_neon(src, dst, cx, cx_safe_end, out_w);
 #endif
     for (; cx < cx_safe_end; cx++) {
@@ -5058,8 +5058,8 @@ static inline void chroma_v_mitchell_scalar(const int16_t *const *restrict r, in
     }
 }
 
-#if defined(SILO_HAVE_X86_SIMD)
-static SILO_TARGET_AVX512 void chroma_v_mitchell_avx512(const int16_t *const *restrict r, int width,
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+static PRAIRIE_TARGET_AVX512 void chroma_v_mitchell_avx512(const int16_t *const *restrict r, int width,
                                                         const int16_t *restrict dc4, uint8_t *restrict dst)
 {
     const __m512i w0 = _mm512_set1_epi16(6407), w1 = _mm512_set1_epi16(2098);
@@ -5090,7 +5090,7 @@ static SILO_TARGET_AVX512 void chroma_v_mitchell_avx512(const int16_t *const *re
         chroma_v_mitchell_scalar(r, cx, width, dc4, dst);
 }
 
-static SILO_TARGET_AVX2 void chroma_v_mitchell_avx2(const int16_t *const *restrict r, int width,
+static PRAIRIE_TARGET_AVX2 void chroma_v_mitchell_avx2(const int16_t *const *restrict r, int width,
                                                     const int16_t *restrict dc4, uint8_t *restrict dst)
 {
     const __m256i w0 = _mm256_set1_epi16(6407), w1 = _mm256_set1_epi16(2098);
@@ -5122,7 +5122,7 @@ static SILO_TARGET_AVX2 void chroma_v_mitchell_avx2(const int16_t *const *restri
 }
 #endif
 
-#if defined(SILO_HAVE_NEON_SIMD)
+#if defined(PRAIRIE_HAVE_NEON_SIMD)
 static void chroma_v_mitchell_neon(const int16_t *const *restrict r, int width,
                                    const int16_t *restrict dc4, uint8_t *restrict dst)
 {
@@ -5151,20 +5151,20 @@ static void chroma_v_mitchell_neon(const int16_t *const *restrict r, int width,
 }
 #endif
 
-static inline void chroma_v_mitchell_row(enum SiloSimdBackend simd, const int16_t *const *restrict r, int width,
+static inline void chroma_v_mitchell_row(enum PrairieSimdBackend simd, const int16_t *const *restrict r, int width,
                                          const int16_t *restrict dc4, uint8_t *restrict dst)
 {
-#if defined(SILO_HAVE_X86_SIMD)
-    if (simd == SILO_SIMD_AVX512) {
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+    if (simd == PRAIRIE_SIMD_AVX512) {
         chroma_v_mitchell_avx512(r, width, dc4, dst);
         return;
     }
-    if (simd == SILO_SIMD_AVX2) {
+    if (simd == PRAIRIE_SIMD_AVX2) {
         chroma_v_mitchell_avx2(r, width, dc4, dst);
         return;
     }
-#elif defined(SILO_HAVE_NEON_SIMD)
-    if (simd == SILO_SIMD_NEON) {
+#elif defined(PRAIRIE_HAVE_NEON_SIMD)
+    if (simd == PRAIRIE_SIMD_NEON) {
         chroma_v_mitchell_neon(r, width, dc4, dst);
         return;
     }
@@ -5175,7 +5175,7 @@ static inline void chroma_v_mitchell_row(enum SiloSimdBackend simd, const int16_
 static int mitchell_pass2_v_tm_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_jobs)
 {
     const MitchellScaleTask *t = (const MitchellScaleTask *)arg;
-    SiloTonemapContext *s = t->s;
+    PrairieTonemapContext *s = t->s;
     const int out_w = s->out_w, out_h = s->out_h, out_cw = out_w >> 1;
     int oy0 = (out_h * jobnr) / nb_jobs;
     int oy1 = (out_h * (jobnr + 1)) / nb_jobs;
@@ -5222,7 +5222,7 @@ static int mitchell_pass2_v_tm_slice(AVFilterContext *ctx, void *arg, int jobnr,
 static int mitchell_vfirst_tm_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_jobs)
 {
     const MitchellScaleTask *t = (const MitchellScaleTask *)arg;
-    SiloTonemapContext *s = t->s;
+    PrairieTonemapContext *s = t->s;
     const AVFrame *in = t->in;
     const int in_w = s->in_w, in_cw = (in_w + 1) >> 1;
     const int out_w = s->out_w, out_h = s->out_h, out_cw = out_w >> 1;
@@ -5235,7 +5235,7 @@ static int mitchell_vfirst_tm_slice(AVFilterContext *ctx, void *arg, int jobnr, 
      * output rows are reused while still cached instead of being evicted by the tone-map LUT. */
     uint16_t *tbuf = s->scale_buf + (size_t)jobnr * s->scale_buf_stride;
     const size_t row_pad = (size_t)FFALIGN(out_w, 32);
-    const int band = SILO_VFIRST_BAND;
+    const int band = PRAIRIE_VFIRST_BAND;
     int16_t  *tm_u = (int16_t *)tbuf;
     int16_t  *tm_v = tm_u + row_pad;
     uint16_t *hy   = (uint16_t *)(tm_v + row_pad);
@@ -5290,7 +5290,7 @@ static int mitchell_vfirst_tm_slice(AVFilterContext *ctx, void *arg, int jobnr, 
 static int mitchell_pass3b_chroma_v_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_jobs)
 {
     const MitchellScaleTask *t = (const MitchellScaleTask *)arg;
-    SiloTonemapContext *s = t->s;
+    PrairieTonemapContext *s = t->s;
     const int out_h = s->out_h, out_cw = s->out_w >> 1, out_ch = out_h >> 1;
     const int max_y = out_h - 1;
     int cy0 = (out_ch * jobnr) / nb_jobs;
@@ -5341,8 +5341,8 @@ static inline unsigned upsample_c_scalar(const uint16_t *restrict s0, const uint
     return (3u * s0[i] + s1[i] + 2u) >> 2;
 }
 
-#if defined(SILO_HAVE_X86_SIMD)
-static SILO_TARGET_AVX512 int upsample_chroma_row_avx512(const uint16_t *restrict s0, const uint16_t *restrict s1,
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+static PRAIRIE_TARGET_AVX512 int upsample_chroma_row_avx512(const uint16_t *restrict s0, const uint16_t *restrict s1,
                                                         int mode, int in_cw, uint16_t *restrict dst)
 {
     const __m512i two = _mm512_set1_epi16(2);
@@ -5376,7 +5376,7 @@ static SILO_TARGET_AVX512 int upsample_chroma_row_avx512(const uint16_t *restric
     return cx;
 }
 
-static SILO_TARGET_AVX2 int upsample_chroma_row_avx2(const uint16_t *restrict s0, const uint16_t *restrict s1,
+static PRAIRIE_TARGET_AVX2 int upsample_chroma_row_avx2(const uint16_t *restrict s0, const uint16_t *restrict s1,
                                                     int mode, int in_cw, uint16_t *restrict dst)
 {
     const __m256i two = _mm256_set1_epi16(2);
@@ -5409,7 +5409,7 @@ static SILO_TARGET_AVX2 int upsample_chroma_row_avx2(const uint16_t *restrict s0
 }
 #endif
 
-#if defined(SILO_HAVE_NEON_SIMD)
+#if defined(PRAIRIE_HAVE_NEON_SIMD)
 static int upsample_chroma_row_neon(const uint16_t *restrict s0, const uint16_t *restrict s1,
                                     int mode, int in_cw, uint16_t *restrict dst)
 {
@@ -5439,18 +5439,18 @@ static int upsample_chroma_row_neon(const uint16_t *restrict s0, const uint16_t 
 }
 #endif
 
-static inline void upsample_chroma_plane_row(enum SiloSimdBackend simd,
+static inline void upsample_chroma_plane_row(enum PrairieSimdBackend simd,
                                              const uint16_t *restrict s0, const uint16_t *restrict s1,
                                              int mode, int in_cw, int in_w, uint16_t *restrict dst)
 {
     int cx = 0;
-#if defined(SILO_HAVE_X86_SIMD)
-    if (simd == SILO_SIMD_AVX512)
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+    if (simd == PRAIRIE_SIMD_AVX512)
         cx = upsample_chroma_row_avx512(s0, s1, mode, in_cw, dst);
-    else if (simd == SILO_SIMD_AVX2)
+    else if (simd == PRAIRIE_SIMD_AVX2)
         cx = upsample_chroma_row_avx2(s0, s1, mode, in_cw, dst);
-#elif defined(SILO_HAVE_NEON_SIMD)
-    if (simd == SILO_SIMD_NEON)
+#elif defined(PRAIRIE_HAVE_NEON_SIMD)
+    if (simd == PRAIRIE_SIMD_NEON)
         cx = upsample_chroma_row_neon(s0, s1, mode, in_cw, dst);
 #endif
     unsigned prev = upsample_c_scalar(s0, s1, cx, mode);
@@ -5465,7 +5465,7 @@ static inline void upsample_chroma_plane_row(enum SiloSimdBackend simd,
 
 /* ---- Fast L1-resident SIMD CPU Dolby Vision P5 PQ-domain Mitchell scaling ---- */
 
-static inline void upsample_chroma_row_fast(enum SiloSimdBackend simd,
+static inline void upsample_chroma_row_fast(enum PrairieSimdBackend simd,
                                             const AVFrame *in, enum AVPixelFormat fmt,
                                             enum AVChromaLocation loc,
                                             int in_w, int in_cw, int in_ch, int y,
@@ -5525,7 +5525,7 @@ static inline void upsample_chroma_row_fast(enum SiloSimdBackend simd,
 static int mitchell_dovi_pass1_lut_h_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_jobs)
 {
     const MitchellScaleTask *t = (const MitchellScaleTask *)arg;
-    SiloTonemapContext *s = t->s;
+    PrairieTonemapContext *s = t->s;
     const AVFrame *in = t->in;
     const int in_w = s->in_w, in_h = s->in_h, out_w = s->out_w;
     const int in_cw = (in_w + 1) >> 1, in_ch = (in_h + 1) >> 1;
@@ -5581,7 +5581,7 @@ static int mitchell_dovi_pass1_lut_h_slice(AVFilterContext *ctx, void *arg, int 
 static int mitchell_dovi_pass2_v_tm_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_jobs)
 {
     const MitchellScaleTask *t = (const MitchellScaleTask *)arg;
-    SiloTonemapContext *s = t->s;
+    PrairieTonemapContext *s = t->s;
     const int out_w = s->out_w, out_h = s->out_h, out_cw = out_w >> 1;
 
     int oy0 = (out_h * jobnr) / nb_jobs;
@@ -5611,7 +5611,7 @@ static int mitchell_dovi_pass2_v_tm_slice(AVFilterContext *ctx, void *arg, int j
     rp_tm.width     = out_w;
 
     for (int oy = oy0; oy < oy1; oy++) {
-        if (s->m_vy->max_taps <= SILO_MITCHELL_MAX_VTAPS) {
+        if (s->m_vy->max_taps <= PRAIRIE_MITCHELL_MAX_VTAPS) {
             const ptrdiff_t hstride = (ptrdiff_t)out_w * (ptrdiff_t)sizeof(int16_t);
             mitchell_vplane_row(s->simd, s->m_vy, (const uint8_t *)s->m_horiz_y,  hstride, out_w, oy, 14, 0, 4095, (int16_t *)rq, 0);
             mitchell_vplane_row(s->simd, s->m_vy, (const uint8_t *)s->m_dovi_h_g, hstride, out_w, oy, 14, 0, 4095, (int16_t *)gq, 0);
@@ -5754,11 +5754,11 @@ static void resample_chroma_row(const AVFrame *in, enum AVPixelFormat ifmt,
 /* ---- Slice-threaded frame processing ---- */
 
 typedef struct TonemapSliceTask {
-    SiloTonemapContext *s;
+    PrairieTonemapContext *s;
     const AVFrame *in;
     AVFrame *out;
-    const SiloLutCacheEntry *lut;
-    SiloAxisMap map[3];
+    const PrairieLutCacheEntry *lut;
+    PrairieAxisMap map[3];
     enum AVPixelFormat in_fmt;
     enum AVPixelFormat out_fmt;
     int topleft_chroma;
@@ -5767,7 +5767,7 @@ typedef struct TonemapSliceTask {
 static int tonemap_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_jobs)
 {
     const TonemapSliceTask *t = (const TonemapSliceTask *)arg;
-    SiloTonemapContext *s = t->s;
+    PrairieTonemapContext *s = t->s;
     const AVFrame *in = t->in;
     AVFrame *out = t->out;
 
@@ -5894,15 +5894,15 @@ static const enum AVPixelFormat k_out_pix_fmts[] = {
 
 static av_cold int init(AVFilterContext *ctx)
 {
-    SiloTonemapContext *s = ctx->priv;
+    PrairieTonemapContext *s = ctx->priv;
     int ret;
 
-    ret = silo_ff_validate_options(ctx, &s->opt);
+    ret = prairie_ff_validate_options(ctx, &s->opt);
     if (ret < 0)
         return ret;
 
-    ff_thread_once(&silo_fast_math_once, init_fast_math_tables);
-    silo_color_state_init(&s->color_state);
+    ff_thread_once(&prairie_fast_math_once, init_fast_math_tables);
+    prairie_color_state_init(&s->color_state);
 
     if (!s->format_str || !strcmp(s->format_str, "same") || !strcmp(s->format_str, "auto")) {
         s->out_fmt = AV_PIX_FMT_NONE;
@@ -5916,32 +5916,32 @@ static av_cold int init(AVFilterContext *ctx)
         }
     }
 
-    s->chroma_fast = (s->opt.quality == SILO_QUALITY_FAST) ? 1 : 0;
+    s->chroma_fast = (s->opt.quality == PRAIRIE_QUALITY_FAST) ? 1 : 0;
 
-    s->simd = SILO_SIMD_SCALAR;
-#if defined(SILO_HAVE_X86_SIMD)
+    s->simd = PRAIRIE_SIMD_SCALAR;
+#if defined(PRAIRIE_HAVE_X86_SIMD)
     {
         int flags = av_get_cpu_flags();
         if (flags & AV_CPU_FLAG_AVX512)
-            s->simd = SILO_SIMD_AVX512;
+            s->simd = PRAIRIE_SIMD_AVX512;
         else if (flags & AV_CPU_FLAG_AVX2)
-            s->simd = SILO_SIMD_AVX2;
+            s->simd = PRAIRIE_SIMD_AVX2;
     }
-#elif defined(SILO_HAVE_NEON_SIMD)
-    s->simd = SILO_SIMD_NEON;
+#elif defined(PRAIRIE_HAVE_NEON_SIMD)
+    s->simd = PRAIRIE_SIMD_NEON;
 #endif
 
     if (s->simd_override >= 0) {
-        if (s->simd_override == SILO_SIMD_SCALAR)
-            s->simd = SILO_SIMD_SCALAR;
-#if defined(SILO_HAVE_X86_SIMD)
-        else if (s->simd_override == SILO_SIMD_AVX2 && (av_get_cpu_flags() & AV_CPU_FLAG_AVX2))
-            s->simd = SILO_SIMD_AVX2;
-        else if (s->simd_override == SILO_SIMD_AVX512 && (av_get_cpu_flags() & AV_CPU_FLAG_AVX512))
-            s->simd = SILO_SIMD_AVX512;
-#elif defined(SILO_HAVE_NEON_SIMD)
-        else if (s->simd_override == SILO_SIMD_NEON)
-            s->simd = SILO_SIMD_NEON;
+        if (s->simd_override == PRAIRIE_SIMD_SCALAR)
+            s->simd = PRAIRIE_SIMD_SCALAR;
+#if defined(PRAIRIE_HAVE_X86_SIMD)
+        else if (s->simd_override == PRAIRIE_SIMD_AVX2 && (av_get_cpu_flags() & AV_CPU_FLAG_AVX2))
+            s->simd = PRAIRIE_SIMD_AVX2;
+        else if (s->simd_override == PRAIRIE_SIMD_AVX512 && (av_get_cpu_flags() & AV_CPU_FLAG_AVX512))
+            s->simd = PRAIRIE_SIMD_AVX512;
+#elif defined(PRAIRIE_HAVE_NEON_SIMD)
+        else if (s->simd_override == PRAIRIE_SIMD_NEON)
+            s->simd = PRAIRIE_SIMD_NEON;
 #endif
     }
 
@@ -5949,7 +5949,7 @@ static av_cold int init(AVFilterContext *ctx)
     int ny, nc;
     resolve_lut_dims(&s->opt, 0, NULL, &ny, &nc);
     av_log(ctx, AV_LOG_VERBOSE,
-           "silo_tonemap: SIMD=%s lut=%dx%dx%d quality=%d chroma_fast=%d cosited=%d\n",
+           "prairie_tonemap: SIMD=%s lut=%dx%dx%d quality=%d chroma_fast=%d cosited=%d\n",
            simd_names[s->simd], ny, nc, nc, s->opt.quality, s->chroma_fast, s->cosited_chroma);
 
     return 0;
@@ -5958,13 +5958,13 @@ static av_cold int init(AVFilterContext *ctx)
 static av_cold void uninit(AVFilterContext *ctx)
 {
 
-    SiloTonemapContext *s = ctx->priv;
-    for (int i = 0; i < SILO_LUT_CACHE_SLOTS; i++) {
+    PrairieTonemapContext *s = ctx->priv;
+    for (int i = 0; i < PRAIRIE_LUT_CACHE_SLOTS; i++) {
         av_freep(&s->cache[i].lut64);
         s->cache[i].valid = 0;
         s->cache[i].lut64_elems = 0;
     }
-    for (int i = 0; i < SILO_DOVI_LUT_SLOTS; i++) {
+    for (int i = 0; i < PRAIRIE_DOVI_LUT_SLOTS; i++) {
         av_freep(&s->dovi_pq_cache[i].lut64);
         s->dovi_pq_cache[i].valid = 0;
         s->dovi_pq_cache[i].n = 0;
@@ -5978,7 +5978,7 @@ static av_cold void uninit(AVFilterContext *ctx)
 
 static int query_formats(AVFilterContext *ctx)
 {
-    SiloTonemapContext *s = ctx->priv;
+    PrairieTonemapContext *s = ctx->priv;
     AVFilterFormats *formats;
     int ret;
 
@@ -6013,21 +6013,21 @@ static int config_props(AVFilterLink *outlink)
 {
     AVFilterContext *ctx = outlink->src;
     AVFilterLink *inlink = ctx->inputs[0];
-    SiloTonemapContext *s = ctx->priv;
+    PrairieTonemapContext *s = ctx->priv;
 
     int ret;
 
     s->in_w = inlink->w;
     s->in_h = inlink->h;
-    ret = silo_ff_resolve_scale_dims(s->in_w, s->in_h, s->opt.out_w, s->opt.out_h, &s->out_w, &s->out_h);
+    ret = prairie_ff_resolve_scale_dims(s->in_w, s->in_h, s->opt.out_w, s->opt.out_h, &s->out_w, &s->out_h);
     if (ret < 0) {
         av_log(ctx, AV_LOG_ERROR, "Invalid scale dimensions w=%d h=%d for input %dx%d\n",
                s->opt.out_w, s->opt.out_h, s->in_w, s->in_h);
         return ret;
     }
     s->scaled = (s->out_w != s->in_w || s->out_h != s->in_h);
-    s->use_mitchell_scaled = (s->scaled && s->opt.quality != SILO_QUALITY_FAST);
-    s->balanced = (s->use_mitchell_scaled && s->opt.quality == SILO_QUALITY_BALANCED);
+    s->use_mitchell_scaled = (s->scaled && s->opt.quality != PRAIRIE_QUALITY_FAST);
+    s->balanced = (s->use_mitchell_scaled && s->opt.quality == PRAIRIE_QUALITY_BALANCED);
 
     outlink->w = s->out_w;
     outlink->h = s->out_h;
@@ -6083,7 +6083,7 @@ static int config_props(AVFilterLink *outlink)
 
         size_t p1_stride = (size_t)FFALIGN(s->in_w,  32) * 9 + 512;
         /* five output rows, one vertically filtered row, and phase-split scratch (three input rows) */
-        size_t p2_stride = (size_t)FFALIGN(s->out_w, 32) * (2 + 3 * SILO_VFIRST_BAND) + (size_t)FFALIGN(s->in_w, 32) * 4 + 512;
+        size_t p2_stride = (size_t)FFALIGN(s->out_w, 32) * (2 + 3 * PRAIRIE_VFIRST_BAND) + (size_t)FFALIGN(s->in_w, 32) * 4 + 512;
         s->scale_buf_stride = FFMAX(p1_stride, p2_stride);
         s->scale_buf = av_calloc((size_t)nthreads, s->scale_buf_stride * sizeof(uint16_t));
         if (!s->scale_buf) {
@@ -6120,7 +6120,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
 {
     AVFilterContext *ctx = inlink->dst;
     AVFilterLink *outlink = ctx->outputs[0];
-    SiloTonemapContext *s = ctx->priv;
+    PrairieTonemapContext *s = ctx->priv;
     int ret;
 
     AVFrame *out = ff_get_video_buffer(outlink, outlink->w, outlink->h);
@@ -6136,10 +6136,10 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
         return ret;
     }
 
-    SiloFrameColorDesc desc;
-    silo_ff_extract_frame_color_desc(in, (enum AVPixelFormat)in->format, &s->opt, &desc);
+    PrairieFrameColorDesc desc;
+    prairie_ff_extract_frame_color_desc(in, (enum AVPixelFormat)in->format, &s->opt, &desc);
 
-    SiloLutCacheEntry *lut = NULL;
+    PrairieLutCacheEntry *lut = NULL;
     ret = get_or_build_lut(ctx, &desc, &lut);
     if (ret < 0) {
         av_frame_free(&in);
@@ -6204,9 +6204,9 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                 const double pow2_b     = 4096.0;
                 const int dims[3]       = { lut->ny, lut->nc, lut->nc };
                 for (int c = 0; c < 3; c++) {
-                    double span = (double)(dims[c] - 1) * 32768.0 * (double)(1 << SILO_AXIS_SHIFT);
+                    double span = (double)(dims[c] - 1) * 32768.0 * (double)(1 << PRAIRIE_AXIS_SHIFT);
                     mtask.tm_map[c].scale_fx  = (int32_t)llround(span / max_sample);
-                    mtask.tm_map[c].offset_fx = 1 << (SILO_AXIS_SHIFT - 1);
+                    mtask.tm_map[c].offset_fx = 1 << (PRAIRIE_AXIS_SHIFT - 1);
                     mtask.tm_map[c].max_fx    = (dims[c] - 1) * 32768 - 1;
                     double k16 = (double)(dims[c] - 1) * 512.0 * pow2_b / max_sample;
                     mtask.tm_map[c].k_u16     = (uint16_t)av_clip((int)llround(k16), 0, 65535);
@@ -6225,16 +6225,16 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
             const int planar_16 = (mtask.in_fmt == AV_PIX_FMT_YUV420P10LE || mtask.in_fmt == AV_PIX_FMT_YUV420P12LE);
             const int vfirst = planar_16 && s->m_vy_t && s->m_vc_t && s->m_hy_t && s->m_hc_t &&
                                s->in_depth == mtask.src_bit_depth &&
-                               s->m_vy_t->max_taps <= SILO_MITCHELL_MAX_VTAPS && s->m_vc_t->max_taps <= SILO_MITCHELL_MAX_VTAPS;
+                               s->m_vy_t->max_taps <= PRAIRIE_MITCHELL_MAX_VTAPS && s->m_vc_t->max_taps <= PRAIRIE_MITCHELL_MAX_VTAPS;
             /* Axis map for the scaled samples: the vertical-first path hands the LUT 14-bit samples
              * [0 .. 4 * max_q12], the horizontal-first path 12-bit ones [0 .. max_q12]. */
             const double max_sample = (double)(vfirst ? 4 * mtask.max_q12 : mtask.max_q12);
             const double pow2_b     = vfirst ? 16384.0 : 4096.0;
             const int dims[3]       = { lut->ny, lut->nc, lut->nc };
             for (int c = 0; c < 3; c++) {
-                double span = (double)(dims[c] - 1) * 32768.0 * (double)(1 << SILO_AXIS_SHIFT);
+                double span = (double)(dims[c] - 1) * 32768.0 * (double)(1 << PRAIRIE_AXIS_SHIFT);
                 mtask.map[c].scale_fx  = (int32_t)llround((double)lut->resolved.lut_scale[c] * span / max_sample);
-                mtask.map[c].offset_fx = (int32_t)llround((double)lut->resolved.lut_offset[c] * span) + (1 << (SILO_AXIS_SHIFT - 1));
+                mtask.map[c].offset_fx = (int32_t)llround((double)lut->resolved.lut_offset[c] * span) + (1 << (PRAIRIE_AXIS_SHIFT - 1));
                 mtask.map[c].max_fx    = (dims[c] - 1) * 32768 - 1;
 
                 double k16 = (double)lut->resolved.lut_scale[c] * (double)(dims[c] - 1) * 512.0 * pow2_b / max_sample;
@@ -6283,7 +6283,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
         ff_filter_execute(ctx, tonemap_slice, &task, NULL, nb_jobs);
     }
 
-    silo_ff_update_output_frame_props(out, &s->opt);
+    prairie_ff_update_output_frame_props(out, &s->opt);
     if (s->scaled) {
         out->sample_aspect_ratio = outlink->sample_aspect_ratio;
         out->crop_top = out->crop_bottom = out->crop_left = out->crop_right = 0;
@@ -6294,18 +6294,18 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
     return ff_filter_frame(outlink, out);
 }
 
-#define OFFSET(x) offsetof(SiloTonemapContext, x)
-static const AVOption silo_tonemap_options[] = {
-    SILO_TONEMAP_COMMON_OPTIONS(SiloTonemapContext, opt),
-    { "format", "Output pixel format (same, yuv420p, nv12)", OFFSET(format_str), AV_OPT_TYPE_STRING, { .str = "same" }, 0, 0, SILO_TONEMAP_OPT_FLAGS },
-    { "cosited_chroma", "Use cosited [0.25, 0.5, 0.25] LEFT chroma downsampling in high/ultra quality", OFFSET(cosited_chroma), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, SILO_TONEMAP_OPT_FLAGS },
-    { "simd", "Override SIMD backend (-1=auto, 0=scalar, 1=avx2, 2=avx512, 3=neon)", OFFSET(simd_override), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 3, SILO_TONEMAP_OPT_FLAGS },
+#define OFFSET(x) offsetof(PrairieTonemapContext, x)
+static const AVOption prairie_tonemap_options[] = {
+    PRAIRIE_TONEMAP_COMMON_OPTIONS(PrairieTonemapContext, opt),
+    { "format", "Output pixel format (same, yuv420p, nv12)", OFFSET(format_str), AV_OPT_TYPE_STRING, { .str = "same" }, 0, 0, PRAIRIE_TONEMAP_OPT_FLAGS },
+    { "cosited_chroma", "Use cosited [0.25, 0.5, 0.25] LEFT chroma downsampling in high/ultra quality", OFFSET(cosited_chroma), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, PRAIRIE_TONEMAP_OPT_FLAGS },
+    { "simd", "Override SIMD backend (-1=auto, 0=scalar, 1=avx2, 2=avx512, 3=neon)", OFFSET(simd_override), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 3, PRAIRIE_TONEMAP_OPT_FLAGS },
     { NULL }
 };
 
-AVFILTER_DEFINE_CLASS(silo_tonemap);
+AVFILTER_DEFINE_CLASS(prairie_tonemap);
 
-static const AVFilterPad silo_tonemap_inputs[] = {
+static const AVFilterPad prairie_tonemap_inputs[] = {
     {
         .name         = "default",
         .type         = AVMEDIA_TYPE_VIDEO,
@@ -6313,7 +6313,7 @@ static const AVFilterPad silo_tonemap_inputs[] = {
     },
 };
 
-static const AVFilterPad silo_tonemap_outputs[] = {
+static const AVFilterPad prairie_tonemap_outputs[] = {
     {
         .name         = "default",
         .type         = AVMEDIA_TYPE_VIDEO,
@@ -6321,15 +6321,15 @@ static const AVFilterPad silo_tonemap_outputs[] = {
     },
 };
 
-const FFFilter ff_vf_silo_tonemap = {
-    .p.name        = "silo_tonemap",
-    .p.description = NULL_IF_CONFIG_SMALL("Silo SIMD HDR-to-SDR tone mapping"),
-    .p.priv_class  = &silo_tonemap_class,
+const FFFilter ff_vf_prairie_tonemap = {
+    .p.name        = "prairie_tonemap",
+    .p.description = NULL_IF_CONFIG_SMALL("Prairie SIMD HDR-to-SDR tone mapping"),
+    .p.priv_class  = &prairie_tonemap_class,
     .p.flags       = AVFILTER_FLAG_SLICE_THREADS,
-    .priv_size     = sizeof(SiloTonemapContext),
+    .priv_size     = sizeof(PrairieTonemapContext),
     .init          = init,
     .uninit        = uninit,
-    FILTER_INPUTS(silo_tonemap_inputs),
-    FILTER_OUTPUTS(silo_tonemap_outputs),
+    FILTER_INPUTS(prairie_tonemap_inputs),
+    FILTER_OUTPUTS(prairie_tonemap_outputs),
     FILTER_QUERY_FUNC(query_formats),
 };

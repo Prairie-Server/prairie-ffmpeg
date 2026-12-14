@@ -1,5 +1,5 @@
 /*
- * Silo unified HDR-to-SDR color science core.
+ * Prairie unified HDR-to-SDR color science core.
  *
  * Implements ITU-R BT.2408 (203-nit SDR reference white), ITU-R BT.2100
  * PQ/HLG OOTF, Dolby Vision Profile 5/8 RPU reshaping (polynomial + MMR),
@@ -22,13 +22,13 @@
  *   License as published by the Free Software Foundation; either
  *   version 2.1 of the License, or (at your option) any later version.
  *
- * Modified for silo-ffmpeg in 2026.
+ * Modified for prairie-ffmpeg in 2026.
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
-#ifndef AVFILTER_SILO_COLOR_H
-#define AVFILTER_SILO_COLOR_H
+#ifndef AVFILTER_PRAIRIE_COLOR_H
+#define AVFILTER_PRAIRIE_COLOR_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -38,88 +38,88 @@
 extern "C" {
 #endif
 
-#define SILO_SDR_WHITE_NITS    203.0f
-#define SILO_SDR_CONTRAST      1000.0f
-#define SILO_HDR_BLACK_NITS    1e-6f
-#define SILO_HLG_PEAK_NITS     1000.0f
+#define PRAIRIE_SDR_WHITE_NITS    203.0f
+#define PRAIRIE_SDR_CONTRAST      1000.0f
+#define PRAIRIE_HDR_BLACK_NITS    1e-6f
+#define PRAIRIE_HLG_PEAK_NITS     1000.0f
 
-#define SILO_EETF_LUT_SIZE     256
-#define SILO_HUE_LUT_SIZE      256
-#define SILO_DOVI_MAX_PIVOTS   9
-#define SILO_DOVI_MAX_SEGMENTS 8
+#define PRAIRIE_EETF_LUT_SIZE     256
+#define PRAIRIE_HUE_LUT_SIZE      256
+#define PRAIRIE_DOVI_MAX_PIVOTS   9
+#define PRAIRIE_DOVI_MAX_SEGMENTS 8
 
-typedef enum SiloTonemapCurve {
-    SILO_TM_NONE = 0,
-    SILO_TM_LINEAR,
-    SILO_TM_GAMMA,
-    SILO_TM_CLIP,
-    SILO_TM_REINHARD,
-    SILO_TM_HABLE,
-    SILO_TM_MOBIUS,
-    SILO_TM_BT2390,
-    SILO_TM_ST2094_40,
-    SILO_TM_ST2094_10,
-    SILO_TM_BT2446A,
-    SILO_TM_SPLINE,
-    SILO_TM_COUNT
-} SiloTonemapCurve;
+typedef enum PrairieTonemapCurve {
+    PRAIRIE_TM_NONE = 0,
+    PRAIRIE_TM_LINEAR,
+    PRAIRIE_TM_GAMMA,
+    PRAIRIE_TM_CLIP,
+    PRAIRIE_TM_REINHARD,
+    PRAIRIE_TM_HABLE,
+    PRAIRIE_TM_MOBIUS,
+    PRAIRIE_TM_BT2390,
+    PRAIRIE_TM_ST2094_40,
+    PRAIRIE_TM_ST2094_10,
+    PRAIRIE_TM_BT2446A,
+    PRAIRIE_TM_SPLINE,
+    PRAIRIE_TM_COUNT
+} PrairieTonemapCurve;
 
-typedef enum SiloGamutMode {
-    SILO_GAMUT_PERCEPTUAL = 0,
-    SILO_GAMUT_SOFTCLIP,
-    SILO_GAMUT_DESATURATE,
-    SILO_GAMUT_CLIP
-} SiloGamutMode;
+typedef enum PrairieGamutMode {
+    PRAIRIE_GAMUT_PERCEPTUAL = 0,
+    PRAIRIE_GAMUT_SOFTCLIP,
+    PRAIRIE_GAMUT_DESATURATE,
+    PRAIRIE_GAMUT_CLIP
+} PrairieGamutMode;
 
-typedef enum SiloInputTransfer {
-    SILO_TRC_PQ = 0,
-    SILO_TRC_HLG,
-    SILO_TRC_DOVI_IPT,
-    SILO_TRC_BT709
-} SiloInputTransfer;
+typedef enum PrairieInputTransfer {
+    PRAIRIE_TRC_PQ = 0,
+    PRAIRIE_TRC_HLG,
+    PRAIRIE_TRC_DOVI_IPT,
+    PRAIRIE_TRC_BT709
+} PrairieInputTransfer;
 
-typedef enum SiloPrimaries {
-    SILO_PRIM_BT709 = 0,
-    SILO_PRIM_BT2020,
-    SILO_PRIM_P3D65
-} SiloPrimaries;
+typedef enum PrairiePrimaries {
+    PRAIRIE_PRIM_BT709 = 0,
+    PRAIRIE_PRIM_BT2020,
+    PRAIRIE_PRIM_P3D65
+} PrairiePrimaries;
 
-typedef enum SiloMatrix {
-    SILO_MAT_BT709 = 0,
-    SILO_MAT_BT2020NC,
-    SILO_MAT_DOVI_IPT
-} SiloMatrix;
+typedef enum PrairieMatrix {
+    PRAIRIE_MAT_BT709 = 0,
+    PRAIRIE_MAT_BT2020NC,
+    PRAIRIE_MAT_DOVI_IPT
+} PrairieMatrix;
 
-typedef enum SiloRange {
-    SILO_RANGE_LIMITED = 0,
-    SILO_RANGE_FULL
-} SiloRange;
+typedef enum PrairieRange {
+    PRAIRIE_RANGE_LIMITED = 0,
+    PRAIRIE_RANGE_FULL
+} PrairieRange;
 
-typedef enum SiloOutputTransfer {
-    SILO_OUT_TRC_BT1886 = 0, /* Matches libplacebo AVCOL_TRC_BT709 */
-    SILO_OUT_TRC_BT709,
-    SILO_OUT_TRC_SRGB,
-    SILO_OUT_TRC_GAMMA22
-} SiloOutputTransfer;
+typedef enum PrairieOutputTransfer {
+    PRAIRIE_OUT_TRC_BT1886 = 0, /* Matches libplacebo AVCOL_TRC_BT709 */
+    PRAIRIE_OUT_TRC_BT709,
+    PRAIRIE_OUT_TRC_SRGB,
+    PRAIRIE_OUT_TRC_GAMMA22
+} PrairieOutputTransfer;
 
-typedef struct SiloPrimariesXY {
+typedef struct PrairiePrimariesXY {
     float rx, ry;
     float gx, gy;
     float bx, by;
     float wx, wy;
-} SiloPrimariesXY;
+} PrairiePrimariesXY;
 
-typedef struct SiloDoviComp {
+typedef struct PrairieDoviComp {
     int num_pivots;
-    float pivots[SILO_DOVI_MAX_PIVOTS];
-    uint8_t method[SILO_DOVI_MAX_SEGMENTS];      /* 0 = poly, 1 = mmr */
-    uint8_t mmr_order[SILO_DOVI_MAX_SEGMENTS];   /* 1..3 */
-    float poly_coeffs[SILO_DOVI_MAX_SEGMENTS][3];
-    float mmr_constant[SILO_DOVI_MAX_SEGMENTS];
-    float mmr_coeffs[SILO_DOVI_MAX_SEGMENTS][3][7];
-} SiloDoviComp;
+    float pivots[PRAIRIE_DOVI_MAX_PIVOTS];
+    uint8_t method[PRAIRIE_DOVI_MAX_SEGMENTS];      /* 0 = poly, 1 = mmr */
+    uint8_t mmr_order[PRAIRIE_DOVI_MAX_SEGMENTS];   /* 1..3 */
+    float poly_coeffs[PRAIRIE_DOVI_MAX_SEGMENTS][3];
+    float mmr_constant[PRAIRIE_DOVI_MAX_SEGMENTS];
+    float mmr_coeffs[PRAIRIE_DOVI_MAX_SEGMENTS][3][7];
+} PrairieDoviComp;
 
-typedef struct SiloDoviParams {
+typedef struct PrairieDoviParams {
     int active;
     int profile;
     int bl_full_range;
@@ -132,10 +132,10 @@ typedef struct SiloDoviParams {
     float ycc_to_rgb[3][3];
     float ycc_to_rgb_offset[3];
     float rgb_to_lms[3][3];
-    SiloDoviComp comp[3];
-} SiloDoviParams;
+    PrairieDoviComp comp[3];
+} PrairieDoviParams;
 
-typedef struct SiloHDR10PlusParams {
+typedef struct PrairieHDR10PlusParams {
     int active;
     float scene_max[3];        /* nits */
     float scene_avg;           /* nits */
@@ -144,22 +144,22 @@ typedef struct SiloHDR10PlusParams {
     float ootf_knee_y;         /* [0, 1] */
     int ootf_num_anchors;      /* 0..15 */
     float ootf_anchors[15];    /* [0, 1] */
-} SiloHDR10PlusParams;
+} PrairieHDR10PlusParams;
 
-typedef struct SiloFrameColorDesc {
-    SiloInputTransfer src_trc;
-    SiloPrimaries src_prim;
-    SiloMatrix src_matrix;
-    SiloRange src_range;
+typedef struct PrairieFrameColorDesc {
+    PrairieInputTransfer src_trc;
+    PrairiePrimaries src_prim;
+    PrairieMatrix src_matrix;
+    PrairieRange src_range;
     int src_bit_depth; /* 8, 10, 12 */
 
-    SiloPrimaries dst_prim;
-    SiloOutputTransfer dst_trc;
-    SiloMatrix dst_matrix;
-    SiloRange dst_range;
+    PrairiePrimaries dst_prim;
+    PrairieOutputTransfer dst_trc;
+    PrairieMatrix dst_matrix;
+    PrairieRange dst_range;
 
-    SiloTonemapCurve curve;
-    SiloGamutMode gamut_mode;
+    PrairieTonemapCurve curve;
+    PrairieGamutMode gamut_mode;
     float curve_param;        /* NAN for curve default */
     float peak_override_nits; /* 0 = auto from metadata */
 
@@ -169,20 +169,20 @@ typedef struct SiloFrameColorDesc {
     float max_cll_nits;
     float max_fall_nits;
     int has_mdcv_primaries;
-    SiloPrimariesXY mdcv_prim;
+    PrairiePrimariesXY mdcv_prim;
 
     int apply_dovi;
     int apply_hdr10p;
 
-    SiloHDR10PlusParams hdr10p;
-    SiloDoviParams dovi;
-} SiloFrameColorDesc;
+    PrairieHDR10PlusParams hdr10p;
+    PrairieDoviParams dovi;
+} PrairieFrameColorDesc;
 
 /*
  * Compact POD parameter block shared byte-for-byte with GPU LUT-generation
  * kernels (CUDA, OpenCL, Metal) and CPU LUT builders.
  */
-typedef struct SiloColorResolved {
+typedef struct PrairieColorResolved {
     uint64_t hash;
 
     int src_trc;
@@ -209,7 +209,7 @@ typedef struct SiloColorResolved {
     /* Dolby Vision linear LMS -> linear BT.2020 RGB: k_dovi_lms2rgb * dovi.rgb_to_lms */
     float dovi_lms_to_bt2020[3][3];
     /* Full DV reshaping metadata */
-    SiloDoviParams dovi;
+    PrairieDoviParams dovi;
 
     /* Tight LUT input domain [lut_min[c] .. lut_max[c]] -> [0..1] via fma(v, lut_scale, lut_offset) */
     float lut_min[3];
@@ -240,7 +240,7 @@ typedef struct SiloColorResolved {
     float tm_output_max_pq;
     float tm_lut_scale;
     float tm_lut_offset;
-    float eetf_lut[SILO_EETF_LUT_SIZE];
+    float eetf_lut[PRAIRIE_EETF_LUT_SIZE];
 
     /* Perceptual gamut mapping parameters & precomputed hue peak table */
     float gamut_min_pq;
@@ -250,44 +250,44 @@ typedef struct SiloColorResolved {
     float perceptual_deadzone;
     float perceptual_strength;
     float softclip_knee;
-    float hue_max_c[SILO_HUE_LUT_SIZE];
+    float hue_max_c[PRAIRIE_HUE_LUT_SIZE];
     uint32_t _pad; /* Explicit 8-byte alignment tail padding (must be 0 before hashing) */
-} SiloColorResolved;
+} PrairieColorResolved;
 
 #if defined(__cplusplus)
-static_assert(sizeof(SiloColorResolved) == 5192, "SiloColorResolved ABI size mismatch");
-static_assert(offsetof(SiloColorResolved, dovi) == 264, "SiloColorResolved.dovi offset mismatch");
-static_assert(offsetof(SiloColorResolved, eetf_lut) == 3112, "SiloColorResolved.eetf_lut offset mismatch");
-static_assert(offsetof(SiloColorResolved, hue_max_c) == 4164, "SiloColorResolved.hue_max_c offset mismatch");
+static_assert(sizeof(PrairieColorResolved) == 5192, "PrairieColorResolved ABI size mismatch");
+static_assert(offsetof(PrairieColorResolved, dovi) == 264, "PrairieColorResolved.dovi offset mismatch");
+static_assert(offsetof(PrairieColorResolved, eetf_lut) == 3112, "PrairieColorResolved.eetf_lut offset mismatch");
+static_assert(offsetof(PrairieColorResolved, hue_max_c) == 4164, "PrairieColorResolved.hue_max_c offset mismatch");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(SiloColorResolved) == 5192, "SiloColorResolved ABI size mismatch");
-_Static_assert(offsetof(SiloColorResolved, dovi) == 264, "SiloColorResolved.dovi offset mismatch");
-_Static_assert(offsetof(SiloColorResolved, eetf_lut) == 3112, "SiloColorResolved.eetf_lut offset mismatch");
-_Static_assert(offsetof(SiloColorResolved, hue_max_c) == 4164, "SiloColorResolved.hue_max_c offset mismatch");
+_Static_assert(sizeof(PrairieColorResolved) == 5192, "PrairieColorResolved ABI size mismatch");
+_Static_assert(offsetof(PrairieColorResolved, dovi) == 264, "PrairieColorResolved.dovi offset mismatch");
+_Static_assert(offsetof(PrairieColorResolved, eetf_lut) == 3112, "PrairieColorResolved.eetf_lut offset mismatch");
+_Static_assert(offsetof(PrairieColorResolved, hue_max_c) == 4164, "PrairieColorResolved.hue_max_c offset mismatch");
 #endif
 
 /* Static cache for expensive one-time gamut hue tables */
-typedef struct SiloColorState {
+typedef struct PrairieColorState {
     int initialized;
-    SiloPrimariesXY cached_src_prim_xy;
-    SiloPrimaries cached_dst_prim;
+    PrairiePrimariesXY cached_src_prim_xy;
+    PrairiePrimaries cached_dst_prim;
     float cached_dst_min_pq;
     float cached_dst_max_pq;
-    float hue_max_c[SILO_HUE_LUT_SIZE];
-} SiloColorState;
+    float hue_max_c[PRAIRIE_HUE_LUT_SIZE];
+} PrairieColorState;
 
-void silo_color_state_init(SiloColorState *st);
+void prairie_color_state_init(PrairieColorState *st);
 
 /* Resolves metadata, matrices, tone-map EETF LUT, perceptual hue table, and hash. */
-void silo_color_resolve(SiloColorState *st,
-                        const SiloFrameColorDesc *desc,
-                        SiloColorResolved *out);
+void prairie_color_resolve(PrairieColorState *st,
+                        const PrairieFrameColorDesc *desc,
+                        PrairieColorResolved *out);
 
 /* Recomputes deterministic 64-bit hash after any post-resolve LUT domain override. */
-uint64_t silo_color_rehash(SiloColorResolved *r);
+uint64_t prairie_color_rehash(PrairieColorResolved *r);
 
 /* Evaluates one normalized [0..1] input YCbCr triple -> normalized [0..1] output YCbCr. */
-void silo_color_eval_ycbcr(const SiloColorResolved *r,
+void prairie_color_eval_ycbcr(const PrairieColorResolved *r,
                            float y_in, float cb_in, float cr_in,
                            float *y_out, float *cb_out, float *cr_out);
 
@@ -299,24 +299,24 @@ void silo_color_eval_ycbcr(const SiloColorResolved *r,
  *   - f16: IEEE 754 half-precision floats (for GPU RGBA16F 3D textures)
  *   - u16: Q15 fixed-point [0..32767] (for fast SIMD integer tetrahedral lookup)
  */
-void silo_color_build_lut3d_f32_slice(const SiloColorResolved *r,
+void prairie_color_build_lut3d_f32_slice(const PrairieColorResolved *r,
                                       int ny, int nc, int y_start, int y_end,
                                       float *out_rgba);
-void silo_color_build_lut3d_f32(const SiloColorResolved *r,
+void prairie_color_build_lut3d_f32(const PrairieColorResolved *r,
                                 int ny, int nc, float *out_rgba);
-void silo_color_build_lut3d_f16(const SiloColorResolved *r,
+void prairie_color_build_lut3d_f16(const PrairieColorResolved *r,
                                 int ny, int nc, uint16_t *out_rgba16f);
-void silo_color_build_lut3d_u16_slice(const SiloColorResolved *r,
+void prairie_color_build_lut3d_u16_slice(const PrairieColorResolved *r,
                                       int ny, int nc, int y_start, int y_end,
                                       uint16_t *out_rgba16);
-void silo_color_build_lut3d_u16(const SiloColorResolved *r,
+void prairie_color_build_lut3d_u16(const PrairieColorResolved *r,
                                 int ny, int nc, uint16_t *out_rgba16);
 
 /* Helper: float32 -> IEEE 754 binary16 (round-to-nearest-even) */
-uint16_t silo_float_to_f16(float f);
+uint16_t prairie_float_to_f16(float f);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* AVFILTER_SILO_COLOR_H */
+#endif /* AVFILTER_PRAIRIE_COLOR_H */

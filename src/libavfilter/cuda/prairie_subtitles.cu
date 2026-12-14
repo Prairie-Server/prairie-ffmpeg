@@ -1,5 +1,5 @@
 /*
- * Silo CUDA GPU subtitle burn-in kernels (event-driven active-tile compositing).
+ * Prairie CUDA GPU subtitle burn-in kernels (event-driven active-tile compositing).
  *
  * Each thread block covers one active 32x32 pixel tile (16x16 threads, each
  * processing a 2x2 luma quad + 1 chroma sample) that intersects at least one
@@ -14,7 +14,7 @@
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
-typedef struct SiloSubRect {
+typedef struct PrairieSubRect {
     int dst_x;
     int dst_y;
     int w;
@@ -24,15 +24,15 @@ typedef struct SiloSubRect {
     float cb_col;
     float cr_col;
     float alpha_scale; /* (255 - transparency) / (255.0f * 255.0f) */
-} SiloSubRect;
+} PrairieSubRect;
 
-typedef struct SiloSubTile {
+typedef struct PrairieSubTile {
     unsigned short tx;
     unsigned short ty;
     unsigned int start;
     unsigned int count;
     unsigned int pad;
-} SiloSubTile;
+} PrairieSubTile;
 
 static __inline__ __device__ unsigned char clamp_u8(float v)
 {
@@ -49,16 +49,16 @@ static __inline__ __device__ unsigned short clamp_p010(float v)
 
 extern "C" {
 
-__global__ void silo_sub_blend_nv12(
+__global__ void prairie_sub_blend_nv12(
     unsigned char *dst_y, int y_linesize,
     unsigned char *dst_uv, int uv_linesize,
     int frame_w, int frame_h,
-    const SiloSubRect *rects,
-    const SiloSubTile *tiles,
+    const PrairieSubRect *rects,
+    const PrairieSubTile *tiles,
     const unsigned int *tile_rect_ids,
     const unsigned char *atlas)
 {
-    SiloSubTile tile = tiles[blockIdx.x];
+    PrairieSubTile tile = tiles[blockIdx.x];
     int x0 = ((int)tile.tx << 5) + ((int)threadIdx.x << 1);
     int y0 = ((int)tile.ty << 5) + ((int)threadIdx.y << 1);
     if (x0 >= frame_w || y0 >= frame_h)
@@ -77,7 +77,7 @@ __global__ void silo_sub_blend_nv12(
 
     unsigned int end = tile.start + tile.count;
     for (unsigned int i = tile.start; i < end; i++) {
-        SiloSubRect r = rects[tile_rect_ids[i]];
+        PrairieSubRect r = rects[tile_rect_ids[i]];
         int rx0 = x0 - r.dst_x;
         int ry0 = y0 - r.dst_y;
 
@@ -145,16 +145,16 @@ __global__ void silo_sub_blend_nv12(
     *uv_ptr = make_uchar2(clamp_u8(pcb), clamp_u8(pcr));
 }
 
-__global__ void silo_sub_blend_p010(
+__global__ void prairie_sub_blend_p010(
     unsigned char *dst_y, int y_linesize,
     unsigned char *dst_uv, int uv_linesize,
     int frame_w, int frame_h,
-    const SiloSubRect *rects,
-    const SiloSubTile *tiles,
+    const PrairieSubRect *rects,
+    const PrairieSubTile *tiles,
     const unsigned int *tile_rect_ids,
     const unsigned char *atlas)
 {
-    SiloSubTile tile = tiles[blockIdx.x];
+    PrairieSubTile tile = tiles[blockIdx.x];
     int x0 = ((int)tile.tx << 5) + ((int)threadIdx.x << 1);
     int y0 = ((int)tile.ty << 5) + ((int)threadIdx.y << 1);
     if (x0 >= frame_w || y0 >= frame_h)
@@ -173,7 +173,7 @@ __global__ void silo_sub_blend_p010(
 
     unsigned int end = tile.start + tile.count;
     for (unsigned int i = tile.start; i < end; i++) {
-        SiloSubRect r = rects[tile_rect_ids[i]];
+        PrairieSubRect r = rects[tile_rect_ids[i]];
         int rx0 = x0 - r.dst_x;
         int ry0 = y0 - r.dst_y;
 
@@ -241,17 +241,17 @@ __global__ void silo_sub_blend_p010(
     *uv_ptr = make_ushort2(clamp_p010(pcb), clamp_p010(pcr));
 }
 
-__global__ void silo_sub_blend_yuv420p(
+__global__ void prairie_sub_blend_yuv420p(
     unsigned char *dst_y, int y_linesize,
     unsigned char *dst_u, int u_linesize,
     unsigned char *dst_v, int v_linesize,
     int frame_w, int frame_h,
-    const SiloSubRect *rects,
-    const SiloSubTile *tiles,
+    const PrairieSubRect *rects,
+    const PrairieSubTile *tiles,
     const unsigned int *tile_rect_ids,
     const unsigned char *atlas)
 {
-    SiloSubTile tile = tiles[blockIdx.x];
+    PrairieSubTile tile = tiles[blockIdx.x];
     int x0 = ((int)tile.tx << 5) + ((int)threadIdx.x << 1);
     int y0 = ((int)tile.ty << 5) + ((int)threadIdx.y << 1);
     if (x0 >= frame_w || y0 >= frame_h)
@@ -271,7 +271,7 @@ __global__ void silo_sub_blend_yuv420p(
 
     unsigned int end = tile.start + tile.count;
     for (unsigned int i = tile.start; i < end; i++) {
-        SiloSubRect r = rects[tile_rect_ids[i]];
+        PrairieSubRect r = rects[tile_rect_ids[i]];
         int rx0 = x0 - r.dst_x;
         int ry0 = y0 - r.dst_y;
 

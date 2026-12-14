@@ -1,6 +1,6 @@
 /*
- * Shared libavformat + libavcodec + libass subtitle track loader for Silo GPU
- * subtitle burn-in filters (silo_subtitles_cuda and silo_subtitles_vt).
+ * Shared libavformat + libavcodec + libass subtitle track loader for Prairie GPU
+ * subtitle burn-in filters (prairie_subtitles_cuda and prairie_subtitles_vt).
  *
  * Matches FFmpeg's libavfilter/vf_subtitles.c (`subtitles=` filter) semantics:
  *   - Supports container inputs (.mks staged tracks, .mkv, .mp4, .mov) with
@@ -15,13 +15,13 @@
  *   Copyright (c) 2011 Baptiste Coudurier
  *   Copyright (c) 2011 Stefano Sabatini
  *   Copyright (c) 2012 Clément Bœsch
- * Modified for silo-ffmpeg in 2026.
+ * Modified for prairie-ffmpeg in 2026.
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
-#ifndef AVFILTER_SILO_SUB_LAVF_H
-#define AVFILTER_SILO_SUB_LAVF_H
+#ifndef AVFILTER_PRAIRIE_SUB_LAVF_H
+#define AVFILTER_PRAIRIE_SUB_LAVF_H
 
 #include <stdint.h>
 #include <string.h>
@@ -40,7 +40,7 @@
 #include "libavutil/mem.h"
 #include "libavutil/pixfmt.h"
 
-static const char *const silo_sub_font_mimetypes[] = {
+static const char *const prairie_sub_font_mimetypes[] = {
     "font/ttf",
     "font/otf",
     "font/sfnt",
@@ -54,19 +54,19 @@ static const char *const silo_sub_font_mimetypes[] = {
     NULL,
 };
 
-static inline int silo_sub_attachment_is_font(const AVStream *st)
+static inline int prairie_sub_attachment_is_font(const AVStream *st)
 {
     const AVDictionaryEntry *tag = av_dict_get(st->metadata, "mimetype", NULL, AV_DICT_MATCH_CASE);
     if (!tag || !tag->value)
         return 0;
-    for (int i = 0; silo_sub_font_mimetypes[i]; i++) {
-        if (av_strcasecmp(silo_sub_font_mimetypes[i], tag->value) == 0)
+    for (int i = 0; prairie_sub_font_mimetypes[i]; i++) {
+        if (av_strcasecmp(prairie_sub_font_mimetypes[i], tag->value) == 0)
             return 1;
     }
     return 0;
 }
 
-static inline enum AVColorSpace silo_sub_resolve_colorspace(ASS_YCbCrMatrix m,
+static inline enum AVColorSpace prairie_sub_resolve_colorspace(ASS_YCbCrMatrix m,
                                                             enum AVColorSpace frame_csp)
 {
     switch (m) {
@@ -91,7 +91,7 @@ static inline enum AVColorSpace silo_sub_resolve_colorspace(ASS_YCbCrMatrix m,
     }
 }
 
-static inline enum AVColorRange silo_sub_resolve_range(ASS_YCbCrMatrix m,
+static inline enum AVColorRange prairie_sub_resolve_range(ASS_YCbCrMatrix m,
                                                        enum AVColorRange frame_range)
 {
     switch (m) {
@@ -112,7 +112,7 @@ static inline enum AVColorRange silo_sub_resolve_range(ASS_YCbCrMatrix m,
  * initialize `renderer` fonts, decode subtitle stream `stream_index` (-1 = best),
  * and populate a new ASS_Track into `*out_track`.
  */
-static inline int silo_sub_load_track_lavf(void *log_ctx,
+static inline int prairie_sub_load_track_lavf(void *log_ctx,
                                            ASS_Library *library,
                                            ASS_Renderer *renderer,
                                            const char *filename,
@@ -181,7 +181,7 @@ static inline int silo_sub_load_track_lavf(void *log_ctx,
     for (unsigned j = 0; j < fmt->nb_streams; j++) {
         const AVStream *att = fmt->streams[j];
         if (att->codecpar->codec_type == AVMEDIA_TYPE_ATTACHMENT &&
-            silo_sub_attachment_is_font(att) &&
+            prairie_sub_attachment_is_font(att) &&
             att->codecpar->extradata && att->codecpar->extradata_size > 0) {
             const AVDictionaryEntry *tag = av_dict_get(att->metadata, "filename", NULL,
                                                        AV_DICT_MATCH_CASE);
@@ -326,4 +326,4 @@ fail:
     return ret;
 }
 
-#endif /* AVFILTER_SILO_SUB_LAVF_H */
+#endif /* AVFILTER_PRAIRIE_SUB_LAVF_H */

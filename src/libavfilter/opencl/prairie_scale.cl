@@ -1,5 +1,5 @@
 /*
- * Silo high-speed pure-SDR OpenCL scaling & 10-bit->8-bit dither kernels.
+ * Prairie high-speed pure-SDR OpenCL scaling & 10-bit->8-bit dither kernels.
  *
  * Portable across OpenCL 1.2 / 2.0 / 3.0 (Intel Arc NEO, UHD/Iris Xe, AMD, NVIDIA):
  *   - Hardware-bilinear tap-pair folding cuts texture fetches in half for
@@ -44,7 +44,7 @@ static inline float bayer_dither(int x, int y)
 /* ---- 4-rows-per-thread Horizontal Separable Bilinear-Pair Pass ---- */
 /* taps[k].x holds unnormalized src x center strictly inside [crop_x+0.5, crop_x+in_w-0.5] */
 
-__kernel void silo_scale_h_y_cl(
+__kernel void prairie_scale_h_y_cl(
     __read_only  image2d_t src_y,
     __write_only image2d_t dst_hy,
     __global const int2   *spans,
@@ -82,7 +82,7 @@ __kernel void silo_scale_h_y_cl(
     if (y0 + 3 < in_h) write_imagef(dst_hy, (int2)(ox, y0 + 3), (float4)(sum.w, 0.0f, 0.0f, 1.0f));
 }
 
-__kernel void silo_scale_h_uv_sp_cl(
+__kernel void prairie_scale_h_uv_sp_cl(
     __read_only  image2d_t src_uv,
     __write_only image2d_t dst_huv,
     __global const int2   *spans,
@@ -121,7 +121,7 @@ __kernel void silo_scale_h_uv_sp_cl(
     if (cy0 + 3 < in_ch) write_imagef(dst_huv, (int2)(ocx, cy0 + 3), (float4)(s3.x, s3.y, 0.0f, 1.0f));
 }
 
-__kernel void silo_scale_h_uv_p_cl(
+__kernel void prairie_scale_h_uv_p_cl(
     __read_only  image2d_t src_u,
     __read_only  image2d_t src_v,
     __write_only image2d_t dst_huv,
@@ -168,7 +168,7 @@ __kernel void silo_scale_h_uv_p_cl(
 /* ---- 4-columns-per-thread Vertical Separable Bilinear-Pair Pass ---- */
 /* vy_taps[k].x holds unnormalized intermediate row center in [0.5, in_h-0.5] */
 
-__kernel void silo_scale_v_y_cl(
+__kernel void prairie_scale_v_y_cl(
     __read_only  image2d_t src_hy,
     __write_only image2d_t dst_y,
     __global const int2   *vy_spans,
@@ -211,7 +211,7 @@ __kernel void silo_scale_v_y_cl(
     if (ox0 + 3 < out_w) write_imagef(dst_y, (int2)(ox0 + 3, oy), (float4)(yv.w, 0.0f, 0.0f, 1.0f));
 }
 
-__kernel void silo_scale_v_uv_sp_cl(
+__kernel void prairie_scale_v_uv_sp_cl(
     __read_only  image2d_t src_huv,
     __write_only image2d_t dst_uv,
     __global const int2   *vuv_spans,
@@ -262,7 +262,7 @@ __kernel void silo_scale_v_uv_sp_cl(
     if (ocx0 + 3 < out_cw) write_imagef(dst_uv, (int2)(ocx0 + 3, ocy), (float4)(c3.x, c3.y, 0.0f, 1.0f));
 }
 
-__kernel void silo_scale_v_uv_p_cl(
+__kernel void prairie_scale_v_uv_p_cl(
     __read_only  image2d_t src_huv,
     __write_only image2d_t dst_u,
     __write_only image2d_t dst_v,
@@ -348,7 +348,7 @@ static inline float sample_y_fast(__read_only image2d_t src_y,
     return yv * norm_scale;
 }
 
-__kernel void silo_scale_fast_sp_to_sp_cl(
+__kernel void prairie_scale_fast_sp_to_sp_cl(
     __write_only image2d_t dst_y,
     __write_only image2d_t dst_uv,
     __read_only  image2d_t src_y,
