@@ -10,7 +10,7 @@ jobs:
     name: Color core, ABI & overlay checks
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Compile and run color core + ABI unit tests
         run: |
           gcc -std=c99 -O3 -Wall -Wextra -Werror -c src/libavfilter/prairie_color.c -o /tmp/prairie_color.o
@@ -23,6 +23,7 @@ jobs:
           bash -n scripts/apply-overlay.sh
           bash -n scripts/build-linux.sh
           bash -n scripts/build-macos.sh
+          bash -n tests/test_ffmpeg_patches.sh
           for p in patches/*.patch; do
             test -s "$p"
             grep -q '^--- a/' "$p"
@@ -36,19 +37,27 @@ jobs:
           fi
 
   build-linux-trixie:
-    name: Build & verify Linux amd64 (Debian Trixie)
+    name: Build & verify Linux ${{ matrix.arch }} (Debian Trixie)
     needs: color-core-check
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build release binary and run clean Trixie runtime verification
         run: |
           source UPSTREAM.env
           docker buildx build \
-            --platform linux/amd64 \
+            --platform linux/${{ matrix.arch }} \
             --file docker/Dockerfile.release-trixie \
-            --build-arg TARGETARCH=amd64 \
+            --build-arg TARGETARCH=${{ matrix.arch }} \
             --build-arg JELLYFIN_FFMPEG_TAG="${JELLYFIN_FFMPEG_TAG}" \
             --build-arg PRAIRIE_FFMPEG_VERSION="${PRAIRIE_FFMPEG_VERSION}" \
             --target runtime-test \
@@ -63,8 +72,11 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Homebrew build dependencies
-        run: brew install $(./scripts/build-macos.sh --print-brew-deps)
+        run: |
+          deps=$(./scripts/build-macos.sh --print-brew-deps)
+          read -r -a formulas <<< "$deps"
+          brew install "${formulas[@]}"
       - name: Build, bundle and verify the macOS tarball
         run: OUT_DIR="$PWD/dist" ./scripts/build-macos.sh "$RUNNER_TEMP/build-macos"
